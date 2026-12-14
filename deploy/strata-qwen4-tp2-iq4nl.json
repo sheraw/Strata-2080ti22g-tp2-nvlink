@@ -1,0 +1,21 @@
+{
+  "_comment": "2026-12-14 建：fork 的 TP2（sfnx 引擎 + UD-IQ4_NL 单文件 split-native + Q8 PLE）。本档不在 ctl 的 exe/args 体系里 —— ctl 硬编码 serve/server.py（Strata 单卡那套），health/relay 不认 fork 的响应。所以这里只写 service，do_start/do_stop 交给 systemd。",
+  "service": "strata-tp2",
+  "port": 8096,
+  "model_name": "qwen4-35b-a3b-iq4nl-tp2-nvlink",
+  "log": "/home/garcia/WorkBuddy/strata-test/Strata/strata-qwen4-tp2-iq4nl.log",
+  "gpus_asked": true,
+  "engine": "/home/garcia/strata-build/build-hicaonmb-split2/src/split/strata-split-2",
+  "native": "/mnt/models/qwen4-tp2/split-native-iq4nl-q8ple.gguf",
+  "mtp": "/mnt/models/qwen4-tp2/mtp-bf16/rt-lr288-v2",
+  "env": {
+    "FNX_EXPERT_RAM_GIB": "3.0",
+    "FNX_EXPERT_PROFILE": "/mnt/models/qwen4-tp2/expert-profile-q4lite-uniform-raw.bin",
+    "FNX_PF_PASS": "4",
+    "FNX_PF_HCSPLIT_F16": "1",
+    "FNX_PFX_ATTN_I8": "1",
+    "FNX_MTP_EXPERTS": "q4_0",
+    "FNX_SKIP_BAR1_CHECK": "1",
+    "FNX_PF_QSA_SPLIT": "0"
+  }
+}

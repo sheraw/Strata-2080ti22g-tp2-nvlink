@@ -1,0 +1,98 @@
+--- /home/garcia/WorkBuddy/strata-test/strata-ctl.sh.bak-tp2service-1214-185541	2026-12-14 18:55:41.981837794 +0800
++++ /home/garcia/WorkBuddy/strata-test/strata-ctl.sh	2026-12-14 18:59:25.027395777 +0800
+@@ -172,6 +172,10 @@
+     iq3_xxs-prod2|iq3xxs-prod2|prod2|iq3_xxs_prod2) echo "iq3_xxs-prod2" ;;
+     # iq3_xxs-prod3：prod2 + PLE 表搬 /dev/shm（tmpfs 页不可回收）+ 显式 native-dense-gguf 枚举
+     iq3_xxs-prod3|iq3xxs-prod3|prod3|iq3_xxs_prod3) echo "iq3_xxs-prod3" ;;
++    # ★ 2026-12-14：服务型档位 —— fork 的 TP2（`strata-tp2.service`，:8096，iq4nl 单文件 split-native）。
++    #   它不在 ctl 的 exe/args 体系里（ctl 硬编码 serve/server.py = Strata 单卡那套，health/relay 不认 fork），
++    #   所以 json 只写 "service": "strata-tp2"，do_start/do_stop 交给 systemctl。单卡档路径完全不变。
++    qwen4-tp2-iq4nl|tp2|tp2-iq4nl|iq4nl-tp2|qwen4-35b-a3b-iq4nl-tp2-nvlink|qwen4_35b_a3b_iq4nl_tp2_nvlink) echo "qwen4-tp2-iq4nl" ;;
+     # prod4/prod5：手工层分割 K=28 / K=30（显示卡 CUDA1 少给层）—— 2026-10-11
+     iq3_xxs-prod4|iq3xxs-prod4|prod4|iq3_xxs_prod4) echo "iq3_xxs-prod4" ;;
+     iq3_xxs-prod5|iq3xxs-prod5|prod5|iq3_xxs_prod5) echo "iq3_xxs-prod5" ;;
+@@ -478,6 +482,50 @@
+   local CFG="$REPO/strata-$key.json"
+   [ -f "$CFG" ] || die "配置不存在：$CFG（这一档还没建包。见 strata-ctl.sh list）"
+ 
++  # ★★★ 2026-12-14：**服务型档位**（fork 的 TP2 这类，不在本脚本的 exe/args 体系里）。
++  #   档位 json 里有 "service": "strata-tp2" ⇒ 启停交给 systemd，ctl 只负责「等健康 + 记档位」。
++  #   本节以下才是原来的单卡档流程，一行未动。
++  local _svc
++  _svc="$(python3 - "$CFG" 2>/dev/null <<'PY'
++import json, sys
++try:
++    print(json.load(open(sys.argv[1])).get("service") or "")
++except Exception:
++    print("")
++PY
++)"
++  if [ -n "$_svc" ]; then
++    local _sport
++    _sport="$(python3 - "$CFG" 2>/dev/null <<'PY'
++import json, sys
++try:
++    print(json.load(open(sys.argv[1])).get("port") or 8096)
++except Exception:
++    print(8096)
++PY
++)"
++    PORT="${STRATA_PORT:-$_sport}"
++    if systemctl --user is-active --quiet "$_svc"; then
++      c_ok "✓ 服务型档位「$key」已在运行（$_svc，:$PORT）"
++      echo "$key" > "$STATE" 2>/dev/null || true
++      return 0
++    fi
++    echo "== 启动服务型档位「$key」（$_svc，:$PORT）$(date '+%H:%M:%S') =="
++    systemctl --user start "$_svc" || die "无法启动 $_svc（看：systemctl --user status $_svc）"
++    local _i
++    for _i in $(seq 1 180); do
++      if curl -fsS -m 3 "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then
++        echo "$key" > "$STATE" 2>/dev/null || true
++        c_ok "✓ 就绪（:$PORT）$(curl -s -m 3 "http://127.0.0.1:$PORT/v1/models" | head -c 110)"
++        return 0
++      fi
++      systemctl --user is-active --quiet "$_svc" \
++        || die "$_svc 起了又退；看：journalctl --user -u $_svc -n 40 --no-pager"
++      sleep 2
++    done
++    die "6 分钟内未就绪（:$PORT）"
++  fi
++
+   # --native / --ple-gguf 指向的 GGUF 必须还在（腾盘可能删过），否则引擎会在加载期才炸
+   local miss; miss="$(python3 - "$CFG" <<'PY' 2>/dev/null
+ import json,os,sys
+@@ -711,6 +759,33 @@
+ 
+ # ---------------------------------------------------------------- stop
+ do_stop() {
++  # ★ 2026-12-14：服务型档位（fork TP2）→ 交给 systemd。
++  #   ⚠ 不能只看 `.strata-current`：service 可能是**手工/开机**起的，而 current 还停在旧单卡档
++  #   （实测：strata stop 去停了 8090 的 socat，8096 的服务照跑）。所以 cur 和 default 都查，
++  #   active 就直接停掉服务并返回。
++  local _ck _cf _svc _sp _seen=" "
++  for _ck in "$(cur_key)" "$(default_key)"; do
++    [ -n "$_ck" ] || continue
++    case "$_seen" in *" $_ck "*) continue ;; esac
++    _seen="$_seen$_ck "
++    _cf="$REPO/strata-$_ck.json"
++    [ -f "$_cf" ] || continue
++    read -r _svc _sp <<< "$(python3 - "$_cf" 2>/dev/null <<'PY'
++import json, sys
++try:
++    d = json.load(open(sys.argv[1]))
++    print(d.get("service") or "-", d.get("port") or 8096)
++except Exception:
++    print("-", 8096)
++PY
++)"
++    [ -n "$_svc" ] && [ "$_svc" != "-" ] || continue
++    if systemctl --user is-active --quiet "$_svc"; then
++      echo "== 停止服务型档位「$_ck」（$_svc，:$_sp）$(date '+%H:%M:%S') =="
++      systemctl --user stop "$_svc" 2>/dev/null && c_ok "✓ 已停 $_svc"
++      return 0
++    fi
++  done
+   local pids; pids="$(port_pids "$PORT")"
+   if [ -z "$pids" ]; then
+     # 端口没了但子进程可能残留（父进程挂了子进程还活着）

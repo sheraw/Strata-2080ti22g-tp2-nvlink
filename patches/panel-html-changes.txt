@@ -1,0 +1,11 @@
+### 卡片速度两行
+372: <div class="row"><span class="k">prefill</span><span class="v" id="st_pf">—</span></div>
+373: <div class="row"><span class="k">decode</span><span class="v" id="st_dec">—</span></div>
+
+### renderStrata 速度赋值
+835: const P = S.perf || {};
+
+### 身份判断
+1084: const _KIND = s.engine_kind || (s.engine === 'strata' ? 'strata' : 'none');
+1096: const _kind = (s && s.engine_kind) || (isS ? 'strata' : ((s && s.up) ? 'vllm' : 'none'));
+2127: const _kd = (LAST && LAST.engine_kind) || (isS ? 'strata' : '');

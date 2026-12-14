@@ -1,0 +1,42 @@
+[Unit]
+# Strata TP2（fork sfnx 引擎，UD-IQ4_NL，8096）—— 与 vllm-panel 同款 user service。
+# 2026-12-14 建：这套不在 strata-ctl 档位体系里（ctl 硬编码 serve/server.py = 单卡那套，
+# 且 health/relay 不认 fork 的 /health 响应 ⇒ 塞进档位会卡 60 分钟超时）。
+Description=Strata TP2 (fork sfnx, IQ4_NL, :8096)
+After=network.target
+# 别和 ctl 的单卡档同时起（都吃满 44G 显存）
+Conflicts=strata.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+
+Environment=REPO=/home/garcia/strata-build/hicaonmb-src
+Environment=ENGINE=/home/garcia/strata-build/build-hicaonmb-split2/src/split/strata-split-2
+Environment=BASE=/mnt/models/qwen4-tp2
+Environment=NATIVE=/mnt/models/qwen4-tp2/split-native-iq4nl-q8ple.gguf
+Environment=QUANT=iq4nl
+Environment=PORT=8096
+Environment=VISION=1
+Environment=VISION_EXE=/home/garcia/WorkBuddy/strata-test/Strata/build-vision-cuda/bin/strata-vision
+Environment=VISION_MMPROJ=/mnt/models/qwen4-tp2/Qwen4-35B-A3B-mmproj-F16.gguf
+Environment=VISION_GPU=0
+Environment=MAX_CONTEXT=1048576
+Environment=SPEC=2
+Environment=LOOKUP=15
+Environment=EXPERT_RAM_GIB=3.0
+Environment=WARMUP=0
+# 2026-12-14：两卡 QSA split 在 chunk 满 8192 行时越界（prefill.cu:1779 peer copy），
+# 关掉走单卡 selection：prefill 32K=3574 / 128K=3507 可跑；代价 decode 151→140。
+Environment=FNX_PF_QSA_SPLIT=0
+Environment=FNX_ARENA_RESERVE_MIB=1536
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+
+WorkingDirectory=/home/garcia/strata-build/hicaonmb-src
+ExecStart=/usr/bin/bash strata_qwen4-tp2-nvlink-example.sh start
+ExecStop=/usr/bin/bash strata_qwen4-tp2-nvlink-example.sh stop
+TimeoutStartSec=900
+TimeoutStopSec=180
+
+[Install]
+WantedBy=default.target

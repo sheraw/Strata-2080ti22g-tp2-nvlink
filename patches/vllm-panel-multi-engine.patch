@@ -1,0 +1,229 @@
+--- /home/garcia/vLLM/vllm-panel.py.bak-portfollow-1214-164053	2026-12-14 16:40:53.531703151 +0800
++++ /home/garcia/vLLM/vllm-panel.py	2026-12-14 17:47:18.553557151 +0800
+@@ -1700,17 +1700,58 @@
+         return False
+ 
+ 
++# ★★★ 2026-12-14：Strata 端口不再写死 —— 同一台机会在不同端口起不同引擎
++#   （8090 单卡 qwen4-q6-bf16 / 8096 TP2 sfnx / 8095 vLLM…）。原来 STRATA_PORT=8090 固定，
++#   换端口后 /metrics 取不到 ⇒ 卡片 9 项全「—」。这里按「谁的 /metrics 里有 engine.model」
++#   自动跟随，并且**每 3 秒重探一次**（端口腾空/换引擎都能自己追上）。
++STRATA_PROBE_PORTS = [int(x) for x in os.environ.get(
++    "STRATA_PROBE_PORTS", "8090,8096,8095,8094,8091,8092,8093").split(",") if x.strip()]
++
++
++def _strata_engine_alive(port, timeout=1.2):
++    d, _err = http_json(f"http://127.0.0.1:{port}/metrics", timeout=timeout)
++    return d if (isinstance(d, dict) and (d.get("engine") or {}).get("model")) else None
++
++
+ def strata_metrics(force=False):
+-    """取 Strata 的 /metrics（一个 JSON）。0.25s 内复用上次结果 —— 采样线程 0.3s 一帧。"""
++    """取 Strata 的 /metrics（一个 JSON）。0.25s 内复用上次结果 —— 采样线程 0.3s 一帧。
++
++    ★ 2026-12-14：跟随在跑的引擎端口（STRATA_PORT 是「当前跟随到的端口」，会自己更新）。
++    """
++    global STRATA_PORT
+     now = time.time()
+     if not force and _strata_cache["d"] is not None and now - _strata_cache["t"] < 0.25:
+         return _strata_cache["d"]
+     # ★ 注意 http_json 返回的是 (data, err) **元组**，不是 dict
+-    d, _err = http_json(f"http://127.0.0.1:{STRATA_PORT}/metrics", timeout=3)
++    d = _strata_engine_alive(STRATA_PORT)
++    if d is None:
++        # 当前端口没有引擎：重探（节流：_strata_probe 每 3s 最多一次）
++        p = _strata_follow_port()
++        if p and p != STRATA_PORT:
++            d2 = _strata_engine_alive(p)
++            if d2 is not None:
++                STRATA_PORT = p
++                d = d2
+     _strata_cache.update(t=now, d=d if isinstance(d, dict) else None)
+     return _strata_cache["d"]
+ 
+ 
++_strata_follow = {"p": None, "t": 0.0}
++
++
++def _strata_follow_port():
++    """在候选端口里找真正在跑的 Strata（3s 缓存，避免每帧扫 7 个端口）。"""
++    now = time.time()
++    if now - _strata_follow["t"] < 3.0 and _strata_follow["p"]:
++        return _strata_follow["p"]
++    for p in ([STRATA_PORT] + [x for x in STRATA_PROBE_PORTS if x != STRATA_PORT]):
++        if _strata_engine_alive(p, timeout=0.8) is not None:
++            _strata_follow.update(p=p, t=now)
++            return p
++    _strata_follow.update(p=None, t=now)
++    return None
++
++
+ def strata_up():
+     d = strata_metrics()
+     return bool(d and (d.get("engine") or {}).get("model"))
+@@ -1865,9 +1906,28 @@
+     age = get_proc_age(pid) if pid else None
+     if age is not None:
+         floor = time.time() - float(age) - 5.0
++        # ★ 2026-12-14：日志不只在 STRATA_ROOT。TP2 fork 的 serve 把日志写在它自己的检出目录
++        #   （hicaonmb-src/strata-qwen4-iq4nl-tp2-nvlink.log），只扫 STRATA_ROOT ⇒
++        #   「路由覆盖 / 专家命中」恒「—」。这里扫多个目录（可用 STRATA_LOG_DIRS 冒号分隔追加）。
++        dirs = [STRATA_ROOT]
++        for extra in os.environ.get("STRATA_LOG_DIRS", "").split(":"):
++            if extra.strip():
++                dirs.append(Path(extra.strip()))
++        dirs.append(Path.home() / "strata-build" / "hicaonmb-src")
++        seen, cand = set(), []
++        for d in dirs:
++            try:
++                if not d.is_dir():
++                    continue
++                for p in d.glob("strata-*.log"):
++                    rp = str(p.resolve())
++                    if rp not in seen:
++                        seen.add(rp)
++                        cand.append(p)
++            except Exception:
++                pass
+         try:
+-            for p in sorted(STRATA_ROOT.glob("strata-*.log"),
+-                            key=lambda x: x.stat().st_mtime, reverse=True):
++            for p in sorted(cand, key=lambda x: x.stat().st_mtime, reverse=True):
+                 if p.stat().st_mtime >= floor:
+                     return p
+         except Exception:
+@@ -2417,6 +2477,54 @@
+     return d
+ 
+ 
++def _sfnx_status_fields(p):
++    """★ 2026-12-14：从 sfnx（TP2 fork）的引擎日志里补齐它 /metrics 里**没有**的字段。
++
++    fork 的 /metrics 只给 engine{model,max_context,images,gen,version,spec,conversation_cache_mib,drafting}
++    —— 没有 kv / expert_slots / arena_mib / mtp_max / lookup / vram_free_mib ⇒ 卡片 9 项全「—」。
++    这些值它启动时都打在日志里：
++      `sfnx: loaded in 35.3 s, context 1048576, MTP K=2, lookup 15, 1 slot(s); 2 cards,
++        sums between them fp16; K/V pool (int8) 1243776 positions free; VRAM free 1000 / 293 MiB`
++      `fnx: 1891 of 10240 routed experts (3.0 GiB) in RAM`
++      `fnx: arena: card 0: 1218 MiB free after its arena`
++    只读日志尾部 256 KiB（每 0.3s 调用一次，别整份扫）。
++    """
++    out = {}
++    try:
++        if not p:
++            return out
++        fp = Path(str(p))
++        if not fp.is_file():
++            return out
++        with open(fp, "r", errors="replace") as f:
++            f.seek(0, 2)
++            size = f.tell()
++            f.seek(max(0, size - 262144))
++            txt = f.read()
++    except Exception:
++        return out
++    m = re.search(r"MTP K=(\d+),\s*lookup (\d+)", txt)
++    if m:
++        out["mtp_max"] = int(m.group(1))
++        out["lookup"] = int(m.group(2))
++    m = re.search(r"K/V pool \(([A-Za-z0-9_]+)\)", txt)
++    if m:
++        out["kv"] = m.group(1)
++    m = re.search(r"VRAM free (\d+) / (\d+) MiB", txt)
++    if m:
++        out["vram_free_mib"] = int(m.group(1))
++    hits = re.findall(r"(\d+) of (\d+) routed experts", txt)
++    if hits:
++        ram_slots, total = int(hits[-1][0]), int(hits[-1][1])
++        out["expert_slots"] = max(0, total - ram_slots)   # 常驻显存的专家数
++        out["expert_slots_total"] = total
++        out["expert_ram_slots"] = ram_slots
++    af = re.findall(r"arena: card \d+: (\d+) MiB free after its arena", txt)
++    if af:
++        out["arena_free_mib"] = max(int(x) for x in af)
++    return out
++
++
+ def strata_status():
+     """Strata 的完整状态块（给前端新卡片用）+ 归一化字段。"""
+     d = strata_metrics()
+@@ -2431,6 +2539,7 @@
+     ctx = e.get("max_context") or 0
+     used = (live.get("prompt_tokens") or 0) + (live.get("generated") or 0)
+     logp = strata_logfile(e.get("model"))
++    _sf = _sfnx_status_fields(logp)      # ★ fork/sfnx 的 /metrics 缺项：从日志补（拿不到的键不会出现）
+     return {
+         "port": STRATA_PORT,
+         "endpoint": f"http://127.0.0.1:{STRATA_PORT}/v1",
+@@ -2439,17 +2548,20 @@
+         "images": e.get("images"),
+         "version": e.get("version"),
+         "build": strata_build_info(),
+-        "kv": e.get("kv"),
++        "kv": e.get("kv") or _sf.get("kv"),
+         "kv_resident": e.get("kv_resident"),
+-        "expert_slots": e.get("expert_slots"),
++        "expert_slots": e.get("expert_slots") or _sf.get("expert_slots"),
+         "expert_slots_primary": e.get("expert_slots_primary"),
++        "expert_slots_total": e.get("expert_slots_total") or _sf.get("expert_slots_total"),
++        "expert_ram_slots": e.get("expert_ram_slots") or _sf.get("expert_ram_slots"),
+         "expert_cache_mib": e.get("expert_cache_mib"),
+         "arena_mib": e.get("arena_mib"),
+-        "spec": e.get("spec"),
+-        "mtp_max": e.get("mtp_max"),
+-        "lookup": e.get("lookup"),
++        "arena_free_mib": _sf.get("arena_free_mib"),
++        "spec": e.get("spec") or _sf.get("mtp_max"),
++        "mtp_max": e.get("mtp_max") or _sf.get("mtp_max"),
++        "lookup": e.get("lookup") or _sf.get("lookup"),
+         "spec_min_p": e.get("spec_min_p"),
+-        "vram_free_mib": e.get("vram_free_mib"),
++        "vram_free_mib": e.get("vram_free_mib") or _sf.get("vram_free_mib"),
+         "pool_workers": e.get("pool_workers"),
+         "pcie_frac": e.get("pcie_frac"),
+         "live": live,
+@@ -2551,8 +2663,18 @@
+     #   ⚠ 分母 prompt_ms 是**该请求整段预处理**（含从前缀缓存恢复 KV、日志里的 6 个
+     #     checkpoint），所以高复用时该值天然偏低 —— 它是"端到端预处理吞吐"，不是纯算力。
+     reqs = d.get("requests") or []
+-    r0 = reqs[-1] if reqs else {}
++    # ★ 2026-12-14：**别假设顺序**。单卡 Strata 的 requests 旧→新（[-1] 最新），
++    #   而 sfnx（TP2 fork）的 /metrics 是**新→旧**（[0] 最新，本次实测）。
++    #   旧写法 `reqs[-1]` 在 fork 上永远取到最旧的那条 ⇒ `now - pf_end` 远超 30s
++    #   ⇒ prefill 结算闸门永不通过 ⇒ 折线图一个 prefill 点都没有。按 time 取最大最稳。
++    r0 = max(reqs, key=lambda r: float(r.get("time") or 0)) if reqs else {}
+     pf_read = float(r0.get("prompt_read") or 0)
++    # ★ 2026-12-14：sfnx（TP2 fork）的 /metrics **不给 requests[].prompt_read**（恒 null），
++    #   但给 prompt_total + reused ⇒ 本次真正读入 = total − reused。
++    #   不补这一句：pf_read=0 ⇒ 下面的结算闸门 `pf_read > 0` 永不通过 ⇒
++    #   折线图的 prefill **一个结算点都没有**（本次实测 3100 个采样全 None）。
++    if pf_read <= 0:
++        pf_read = max(0.0, float(r0.get("prompt_total") or 0) - float(r0.get("reused") or 0))
+     pf_sec = float(r0.get("prompt_ms") or 0) / 1000.0
+     # ★★★ `requests[].time` 是**请求【开始】时刻**（本机核对：`duration_s ≈ prompt_ms + decode_ms`）
+     #   ⇒ 判新鲜度必须用 **time + duration_s**。否则本机 agent 场景（单请求 1~4 分钟）
+@@ -2599,7 +2721,11 @@
+     s["thinking_tok"] = live.get("thinking_tokens")
+     s["answering_tok"] = live.get("answering_tokens")
+     _pf_on = (_lv_state in ("reading", "prefill")
+-              or "reading" in _lv_phase or "prefill" in _lv_phase)
++              or "reading" in _lv_phase or "prefill" in _lv_phase
++              # ★ 2026-12-14：sfnx 的 live.state 只有 idle / generating（没有 reading），
++              #   一次请求的 prefill 阶段也报 generating ⇒ 用「prompt_read 还没走完 / generated 还是 0」判。
++              or (_lv_state in ("generating", "reading")
++                  and live.get("prompt_tokens") is not None and not live.get("generated")))
+     if _pf_on:
+         s["pf_active"] = True
+         s["pf_busy_s"] = float(live.get("elapsed_s") or 0)
+@@ -3435,6 +3561,11 @@
+             #   ★★ 第四次栽在同一个坑上：这些键写在 `strata_status()` 的返回里，
+             #   **前端读的是 st 顶层** ⇒ 不显式挂进来就一直读到 None。
+             #   定论不变：要给前端看的状态，必须挂进这个 st.update()。
++            # ★★★ 2026-12-14：`kind` 是**输出文体**（中文/英文/代码/推理…），**不是引擎身份**！
++            #   前端 `_KIND = s.kind` 拿它当身份判 ⇒ 文体为「英文」时 isS=false
++            #   ⇒ **整张 STRATA 卡片被 display:none 隐藏**（王老板当场发现卡片没了）。
++            #   身份单独给 engine_kind（vllm / tp2 / strata / none），别再让两种语义共用一个键。
++            engine_kind=engine_kind(),
+             kind=sst.get("kind"),
+             kind_feat=sst.get("kind_feat"),
+             kind_len=sst.get("kind_len"),
