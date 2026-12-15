@@ -1,0 +1,33 @@
+--- prefill.cu.bak-qsa-peer-sync-1215-151433	2026-12-15 15:14:34.069674606 +0800
++++ prefill.cu	2026-12-15 15:15:08.988337173 +0800
+@@ -1775,15 +1775,27 @@
+                                        p.cells + (size_t) r0 * qsa_maxsel(), p.ncells + r0, active_pools, gctl, Tg,
+                                        b.att_ring.card, s, p.qsa_pbuf + (size_t) off * qsa_maxsel(), p.qsa_pnbuf + off);
+                         }
++                        // ★★★ 2026-12-15 修（QSA_SPLIT=1 长 prompt 越界）：`cells` 是单缓冲，
++                        //   本段写的是**对端卡的 cells**。原顺序是 peer copy 之后就 write/wait，
++                        //   而对方可能还在用它上一层 attn 的 cells（读 cell id 索引 KV）——
++                        //   覆盖后 attn 读到半新半旧的 id ⇒ 索引越界（报错点还会在 stage copy /
++                        //   attn wait / prefill sync 之间随机漂移；STEP_SYNC 一开就消失）。
++                        //   现在拆两拍（仍用同一条 qsa_flag，序号 qseq / qseq+1）：
++                        //   A: select(l) 在各自 stream 上晚于 attn(l-1) ⇒ 先写 "attn(l-1) 完成"
++                        //      并等对端同样的声明，**之后**才写对方 cells；
++                        //   B: 写完再收一次，作为 attn(l) 读 cells 前的屏障。两拍都先写后等 ⇒ 无死锁。
++                        const unsigned qseq = ++p.qsa_seq;
++                        cud(cuStreamWriteValue32((CUstream) s, (CUdeviceptr) p.qsa_peer_flag, qseq, 0), "qsa flag A");
++                        cud(cuStreamWaitValue32((CUstream) s, (CUdeviceptr) p.qsa_flag, qseq, CU_STREAM_WAIT_VALUE_GEQ), "qsa wait A");
+                         if (my_C > 0) {
+                             ckc(cudaMemcpyAsync(p.qsa_peer_cells + (size_t) my_r0 * qsa_maxsel(), p.qsa_pbuf,
+                                                 (size_t) my_C * qsa_maxsel() * sizeof(int), cudaMemcpyDefault, s), "qsa peer cells");
+                             ckc(cudaMemcpyAsync(p.qsa_peer_ncells + my_r0, p.qsa_pnbuf,
+                                                 (size_t) my_C * sizeof(int), cudaMemcpyDefault, s), "qsa peer ncells");
+                         }
+-                        const unsigned qseq = ++p.qsa_seq;
+-                        cud(cuStreamWriteValue32((CUstream) s, (CUdeviceptr) p.qsa_peer_flag, qseq, 0), "qsa flag");
+-                        cud(cuStreamWaitValue32((CUstream) s, (CUdeviceptr) p.qsa_flag, qseq, CU_STREAM_WAIT_VALUE_GEQ), "qsa wait");
++                        const unsigned qseq2 = ++p.qsa_seq;
++                        cud(cuStreamWriteValue32((CUstream) s, (CUdeviceptr) p.qsa_peer_flag, qseq2, 0), "qsa flag B");
++                        cud(cuStreamWaitValue32((CUstream) s, (CUdeviceptr) p.qsa_flag, qseq2, CU_STREAM_WAIT_VALUE_GEQ), "qsa wait B");
+                     } else {
+                         for (int g = 0; g * AR < C; ++g) {
+                             const int r0 = g * AR, Tg = std::min(AR, C - r0);
