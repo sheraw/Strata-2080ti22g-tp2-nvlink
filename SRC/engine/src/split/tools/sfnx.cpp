@@ -867,6 +867,10 @@ struct Server {
                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,
                      st.generated * 1000.0 / std::max(1.0, st.decode_ms), st.drafts_accepted, st.drafts_offered, st.rounds, st.lookup_rounds,
                      st.decode_ms / std::max(1, st.rounds));
+        if (fnx::env_flag("FNX_DECODE_STATS"))
+            std::fprintf(stderr, "sfnx: decode stats: verify wall %.1f gpu %.1f launch %.1f | draft %.1f gpu %.1f calls %d | commit %.1f | host rest %.1f | %d rounds\n",
+                         st.verify_ms, st.verify_gpu_ms, st.launch_ms, st.draft_ms, st.draft_gpu_ms, st.draft_calls, st.commit_ms,
+                         st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms, st.rounds);
         slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
         save_routes();
     }

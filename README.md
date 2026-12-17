@@ -4,8 +4,12 @@
 > **12-15/12-16 更新**：① 修掉 prefill QSA 两卡 peer copy 竞态（`QSA_SPLIT=1` 长 prompt 全过，250W 下 128K prefill +11.9%、decode +5%）；
 > ② 引擎补发上游格式 `PP` 行（monitor 的 PREFILL 大字恢复）；③ 5 个 split 内核位一致优化（q8rb / qsarows / QSA multirow / down-shuffle / s1）；
 > ④ 会话缓存 4→16 GiB、arena 预留 2048 MiB。数据见 `BENCH.md` §8，改动见 `FORK.md` 与 `patches/`。
+> **12-17 更新**：⑤ Q6 原生特化——gate/up 原生 Q6_K + down Q4_0（转换器 `--upcast q8_0`）、Q6_K 专用
+> decode 核（`moe_q6k.cuh`）、prefill `MmTile<T_Q6_K>` tensor-core 核、qkv_segs 单次分段 Q8_0 launch、
+> `FNX_OP_TIME`/`FNX_DECODE_STATS` 取证工具；**150W 生产档 decode 207~220 tok/s、prefill 128K 3547 tok/s、
+> 加载 39.6 s**。数据见 `BENCH.md` §9，改动见 `patches/q6-native-20261217.patch`。
 > **适用**：两张魔改 22 GB 2080 Ti（sm_75）、NVLink 桥、双路 X79/X99 工作站
-> **一句话结果**：Qwen4-35B-A3B（MoE 256 专家）**decode 120~152 tok/s、prefill 3236~3574 tok/s、1M 上下文**，
+> **一句话结果**：Qwen4-35B-A3B（MoE 256 专家）**decode 207~220 tok/s、prefill 128K 3547 tok/s、1M 上下文（150W 生产档；口径注记见 `BENCH.md` §9）**，
 > `strata start` 一键起，开机自启。
 >
 > 本文档面向"让另一个 AI 照着做就能复现"。每步都有 **判据**（怎么确认成功），每个 ⚠ 都是实测踩过的坑。

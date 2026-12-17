@@ -134,6 +134,11 @@ cfg = {
     "gpu": [int(g) for g in gpus.split(",") if g.strip()],
     "gpus_asked": True,
     "drafting": "mtp",
+    # 2026-12-17: 推理段整段重复（thinking 循环）的服务端防护。
+    # - reasoning_loop_recovery: "recover" 检测到重复段落后切低 effort 继续，并抬高 presence penalty 打断循环；
+    # - reasoning_budget_tokens: 思考上限（不设时按 max_tokens 自动算是 98304，太大），防止不受控的长思考。
+    "reasoning_loop_recovery": os.environ.get("REASONING_LOOP_RECOVERY", "recover"),
+    "reasoning_budget_tokens": int(os.environ.get("REASONING_BUDGET_TOKENS", "32768")),
 }
 
 if vision_on not in ("", "0"):

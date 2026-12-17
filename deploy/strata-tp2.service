@@ -1,8 +1,8 @@
 [Unit]
-# Strata TP2（fork sfnx 引擎，UD-IQ4_NL，8096）—— 与 vllm-panel 同款 user service。
+# Strata TP2（fork sfnx 引擎，Q6 原生特化档，8096）—— 与 vllm-panel 同款 user service。
 # 2026-12-14 建：这套不在 strata-ctl 档位体系里（ctl 硬编码 serve/server.py = 单卡那套，
 # 且 health/relay 不认 fork 的 /health 响应 ⇒ 塞进档位会卡 60 分钟超时）。
-Description=Strata TP2 (fork sfnx, IQ4_NL, :8096)
+Description=Strata TP2 (fork sfnx, Q6 native, :8096)
 After=network.target
 # 别和 ctl 的单卡档同时起（都吃满 44G 显存）
 Conflicts=strata.service
@@ -14,9 +14,10 @@ RemainAfterExit=yes
 Environment=REPO=/home/garcia/strata-build/hicaonmb-src
 Environment=ENGINE=/home/garcia/strata-build/build-hicaonmb-split2/src/split/strata-split-2
 Environment=BASE=/mnt/models/qwen4-tp2
-Environment=NATIVE=/mnt/models/qwen4-tp2/split-native-q4kxl-q8ple.gguf
+Environment=NATIVE=/mnt/models/qwen4-tp2/split-native-q6natd-q8ple.gguf
 Environment=QUANT=iq4nl
-Environment=TAG=q4kxl-tp2-nvlink
+Environment=TAG=q6-tp2-nvlink
+Environment=MODEL_NAME=qwen4-35b-a3b-q6-tp2-nvlink
 Environment=PORT=8096
 Environment=VISION=1
 Environment=VISION_EXE=/home/garcia/WorkBuddy/strata-test/Strata/build-vision-cuda/bin/strata-vision
@@ -31,8 +32,9 @@ Environment=FNX_PF_ROWS=4096
 Environment=BATCH=2
 Environment=STRATA_BATCH_MTP=1
 Environment=STRATA_BATCH_MTP_SERIAL=1
-# 2026-12-14：两卡 QSA split 在 chunk 满 8192 行时越界（prefill.cu:1779 peer copy），
-# 关掉走单卡 selection：prefill 32K=3574 / 128K=3507 可跑；代价 decode 151→140。
+# 2026-12-14：两卡 QSA split 在 chunk 满 8192 行时越界（prefill.cu:1779 peer copy），当时关掉。
+# 2026-12-15：两拍 flag 竞态修复（FORK #6）后长 prompt 全过，重新打开；250W 下 prefill +11.9%、decode +5%。
+# 2026-12-17：150W 生产档重测即当前基线（BENCH.md §9：decode 207~220 tok/s、prefill 128K 3547 tok/s）。
 Environment=FNX_PF_QSA_SPLIT=1
 Environment=FNX_ARENA_RESERVE_MIB=2048
 Environment=CONV_CACHE_MIB=16384
@@ -41,8 +43,9 @@ Environment=CONV_CACHE_MIB=16384
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 
 WorkingDirectory=/home/garcia/strata-build/hicaonmb-src
-# 功耗墙由系统级 gpu-power-limit 服务管理（本机生产=150W，用户设定）。250W 时 QSA_SPLIT=1 才有正收益、
-# 且 prefill/decode 再涨 6~24%——数据与取舍见 BENCH.md §8.2/§8.3；改功耗请改 /etc/default/gpu-power-limit。
+# 功耗墙由系统级 gpu-power-limit 服务管理（/etc/default/gpu-power-limit，本机生产=150W，用户设定）。
+# 解锁 250W 旧 q4kxl 口径 prefill/decode 再涨 6~24%（BENCH §8.2）；12-17 引擎优化后 150W 即生产基线（§9）。
+# 改功耗请改 /etc/default/gpu-power-limit。
 ExecStart=/usr/bin/bash strata_qwen4-tp2-nvlink-example.sh start
 ExecStop=/usr/bin/bash strata_qwen4-tp2-nvlink-example.sh stop
 TimeoutStartSec=900

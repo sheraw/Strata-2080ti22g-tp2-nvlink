@@ -1,8 +1,10 @@
-# 性能基线（2026-12-14 实测；§8 = 12-15/12-16 更新）
+# 性能基线（2026-12-14 实测；§8 = 12-15/12-16 更新；§9 = 12-17 Q6 原生生产基线）
 
 环境：2 × RTX 2080 Ti 22 GB（NVLink NV1），2 × E5-2696 v3，125.7 GB RAM，内核 6.18.48，CUDA 12.9。
 引擎：`hicaonmb-src/build-hicaonmb-split2/src/split/strata-split-2`（85,817,320 B）。
 模型：`split-native-iq4nl-q8ple.gguf`（40 GB = IQ4_NL 主干 21.58 GB + Q8_0 PLE 20.27 GiB）。
+
+> ⚠ §1~§8 是 iq4nl/q4kxl 时代的历史基线；**当前生产基线 = §9（2026-12-17 q6natd 档，150W）**。
 
 ---
 
@@ -170,3 +172,67 @@ prefill pass at 0: 1 chunks, 1100 rows in 928.0 ms
   server.py 原生解析 ⇒ monitor 顶部 PREFILL 大字恢复（实测 87K prompt：3054→3026→2980 tok/s 随 chunk 更新）。
 - **会话缓存 4→16 GiB**（unit `CONV_CACHE_MIB=16384`）：多会话切换从"全量重读 88 s"变为 **0.2~0.4 s 命中**。
 - **arena 预留 1536→2048 MiB**：GPU1 桌面/EDA 起来后不再只剩 195 MiB。
+
+---
+
+## 9. 2026-12-17 Q6 原生生产基线（当前生产档重测）
+
+生产档更换：`split-native-q6natd-q8ple.gguf`（44.2 GiB = gate/up 原生 Q6_K + down Q4_0 + Q8 PLE；
+转换器 `qwen4_split_native.py` 新增 `--upcast q8_0`）。引擎 = 12-17 20:13 构建（96,567,296 B），
+含 Q6 原生特化 + Q6_K 专用 decode kernel（`moe_q6k.cuh`）+ prefill `MmTile<T_Q6_K>` + qkv_segs 单次分段
+Q8_0 launch + `FNX_OP_TIME`/`FNX_DECODE_STATS` 取证工具（回放：`patches/q6-native-20261217.patch`）。
+配置 `strata-qwen4-q6-tp2-nvlink.json`：spec2 / lookup15 / batch2 / `FNX_PF_QSA_SPLIT=1` /
+`ARENA_RESERVE_MIB=2048` / conv-cache 16 GiB / `EXPERT_RAM_GIB=0` / MTP draft 专家 q4_0。
+**功耗墙 150W（生产设定，未解锁）。**
+
+### 9.1 加载与显存（22:03 实启）
+
+| 项 | 值 |
+|---|---|
+| 加载 | **39.6 s**（24.6 GB 磁盘读 @1.11 GB/s + 0.5 GB 页缓存；原单卡 Q6：180~201 s） |
+| arena 后显存余量 | card0 2,956 / card1 1,822 MiB |
+| KV pool | int8，1,220,544 positions（1M ctx 需 1,048,576） |
+| 运行时显存占用 | 19,050 / 20,179 MiB（带真实 agent 会话并发） |
+
+### 9.2 tp2_bench 重测（22:47 · 冷 prompt+nonce · count-up 任务 · 服务器自报 + sfnx 行）
+
+污染检查：套件窗口内新增 sfnx 行 = **7/7**（全部为本 bench 请求，零并发干扰）。
+
+| prompt | prefill | decode（128 tok） |
+|---|---|---|
+| 2K | 695 tok/s¹ | 219.6 tok/s |
+| 8K | 3,167 tok/s | 209.2 tok/s |
+| 32K | **3,171~3,517 tok/s**（4 跑） | 215.6 tok/s |
+| 128K | **3,547 tok/s** | 210.0 tok/s |
+
+¹ 2K 为引擎长时间空闲后的首个请求（时钟爬升/冷路径），属离群值；口径以 8K 及以上为准。
+
+decode 长文（32K prompt、900 tok 目标）：**207.4~209.3 tok/s**（13.9~14.3 ms/轮；900 tok / 303 轮）。
+**接受率口径警示**：count-up 任务高度可预测，本 bench 接受率 97~98%（597/610）；
+真实文本接受率仍是 §3 的 47~52%，真实文本 decode 会低于本表——但与 §8 各表口径完全相同
+（同 count-up 任务），跨期对比有效。
+
+### 9.3 同晚真实 agent 会话（非 bench，真实流量，缓存对话）
+
+| 时点 | 上下文 | 单轮输出 | 速率 |
+|---|---|---|---|
+| 晚 | 16.1K（冷） | 308 tok | 182.4 tok/s |
+| 晚 | 47.7K（95% 命中） | 2,105 tok | 170.9 tok/s |
+| 深夜 | 146.6K | 2,571 tok | 146.0 tok/s |
+| 深夜 | **153.2K**（98.8% 命中） | **9,351 tok**（60 s 连续） | **155.7 tok/s** |
+
+多轮长上下文缓存对话稳定运行，无锁死、无 Xid。
+
+### 9.4 与历史口径对照
+
+| 口径 | decode | prefill 32K / 128K | 加载 | 功耗 |
+|---|---|---|---|---|
+| 12-15 q4kxl·250W·QSA1（§8.1） | ~210 | 3,929 / 3,923 | 27~32 s | 250W 解锁 |
+| 12-15 q4kxl·150W（§8.2/8.3） | 160~180 | 3,051 / — | — | 150W |
+| **12-17 q6natd·150W（本节）** | **207~220** | **3,171~3,517 / 3,547** | **39.6 s** | **150W 生产** |
+
+decode 与旧 250W 口径持平略好（无需解锁功耗墙）；prefill 比 q4kxl@250W 低 ~10%（Q6 专家字节更多）；
+加载比旧 27~32 s 慢（44.2 GiB 对 40 GiB，且本轮大头是冷磁盘读）。
+
+⚠ §8.3「150W 下 QSA_SPLIT=1 净负」的结论基于 12-15 的 q4kxl 引擎；12-17 引擎（qkv_segs 等）之后，
+**QSA_SPLIT=1 @150W 即当前生产基线**（本节数字都在该配置下测得）。如需复核对比，用 tp2_bench.py 重测。

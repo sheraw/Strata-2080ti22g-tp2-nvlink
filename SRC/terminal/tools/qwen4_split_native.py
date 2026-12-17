@@ -101,6 +101,10 @@ def main() -> int:
     ap.add_argument("--lr", type=int, default=LR_TARGET, help="padded HC low_rank (default 288)")
     ap.add_argument("--down-type", choices=("q4_0", "keep"), default="q4_0",
                     help="requantize blk.*.ffn_down_exps.weight to Q4_0 (default) or keep source")
+    ap.add_argument("--upcast", choices=("none", "q8_0"), default="none",
+                    help="losslessly upcast expert gate/up to Q8_0 (2026-12-17): the TP2 engine's expert "
+                         "whitelist (model.cpp check_supported) has no Q6_K, but Q8_0 is on it and a Q6_K/Q5_K "
+                         "source upcasts losslessly - Q6 precision on TP2 via Q8_0 storage")
     a = ap.parse_args()
 
     r = gguf.GGUFReader(a.gguf)
@@ -134,6 +138,15 @@ def main() -> int:
         w.add_key_value(key, val, vtype, subtype)
 
     def add_one(name: str, data: np.ndarray, ttype: Q, shape) -> None:
+        if a.upcast == "q8_0" and name.endswith(("ffn_gate_exps.weight", "ffn_up_exps.weight")) \
+                and ttype != Q.Q8_0:
+            # 无损上调：源精度（Q5_K/Q6_K）原样进 Q8_0 容器（Q8_0 比两者都细）
+            ne0, ne1, ne2 = int(shape[0]), int(shape[1]), int(shape[2])
+            flat = gguf.quants.dequantize(np.asarray(data).reshape(-1), ttype).astype(np.float32)
+            q = gguf.quants.quantize(np.ascontiguousarray(flat.reshape(ne2 * ne1, ne0)), Q.Q8_0)
+            row_b = (ne0 // 32) * 34
+            w.add_tensor(name, np.asarray(q).reshape(ne2, ne1, row_b), raw_dtype=Q.Q8_0)
+            return
         if name.endswith(F32_SUFFIXES) and ttype != Q.F32:
             # the engine's wanted_type() reads these as F32 and does not convert a UD-Q4_K_XL file
             mat = dequant_2d(data, ttype, shape)

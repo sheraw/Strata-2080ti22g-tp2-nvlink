@@ -24,6 +24,7 @@
 | 7 | ★ **补发上游 `PP` 行（12-16）**：fork 的 split 引擎不发 `PP <done> <total> <ms> <rate>`，server.py 解析的 `prefill_tok_s_mean` 恒 None ⇒ monitor 顶部 PREFILL 大字永远「—」。按 llama.cpp 格式在 `Engine::prefill()` chunk 循环里补发 | `patches/prefill-pp-line.patch` |
 | 8 | ★ **split 内核位一致优化（12-16）**：QSA lookup 窗 multirow 打分（块只载一次，uint16 分数与 `k_idx_score` 位一致）、`kernels.cu` qsarows 分支、`dense.cuh` Q8S 线程/TC 模板参、`moe_q4k.cuh` 组内单趟加载（kernel-iter probe 实测各窗更快）、`moe.cuh` down 投影 warp-shuffle 归约（位一致）。全部默认路径，无新开关 | `patches/split-kernel-opt-20261216.patch` |
 | 9 | **启动脚本加固（12-15）**：QSA/RESERVE 等关键 env 同时写进档位 json（手动 start 不再丢）；ready 探测 `/v1/status`→`/health`（API key 场景下不再 401 误杀） | `scripts/strata_qwen4-tp2-nvlink-example.sh` |
+| 10 | ★ **Q6 原生特化 + 取证工具（12-17）**：① T_Q6_K 进白名单/三张 dispatch 表（gate/up 原生 Q6_K + down Q4_0 档，转换器 `qwen4_split_native.py --upcast q8_0`）；② prefill `MmTile<T_Q6_K>` tensor-core 核（`moe_mma.cuh`；210B/块非 16 倍数 ⇒ `mm_loadu4` 逐字节装 uint4，修 `cublas gemm: 13`）；③ Q6_K 专用 decode 核 `moe_q6k.cuh`（32 lanes/row、8×210B 块全 hoist 寄存器、算术序与 `vec_dot_q6_K_q8_1` 位一致；T=16 窗 -76%，T≥5 长窗显著）；④ qkv_segs：q/k/v 单次分段 Q8_0 launch 替代 3× `q8s_gemv`；⑤ `optime.hpp`（`FNX_OP_TIME` 每算子 CUDA-event 计时）+ `FNX_DECODE_STATS` 轮内分解；⑥ 150W 生产实测 decode 207~220 tok/s、prefill 128K 3547 tok/s（`BENCH.md` §9） | `patches/q6-native-20261217.patch`、`SRC/strata-qwen4-q6-tp2-nvlink.json` |
 
 补丁回放方法（对干净的 fork 检出）：
 
@@ -32,12 +33,14 @@ cd Strata-2080ti22g-tp2-main
 patch -p1 < patches/prefill-qsa-peer-sync.patch      # 先
 patch -p1 < patches/prefill-pp-line.patch            # 后（叠在 6 之上）
 patch -p1 < patches/split-kernel-opt-20261216.patch  # 独立
+patch -p1 < patches/q6-native-20261217.patch         # 叠在 8 之上（kernels.cu/dense.cuh 上下文重叠）
 ```
 
 ## 本 fork 不打算改的东西（明确边界）
 
 - ~~不修上游 prefill 的 QSA 跨卡越界~~ → **12-15 已修**（改动 #6，两拍 flag 同步；原根治方案推演见 `notes/KNOWN-ISSUES.md` §1.5）。
-  注意：修复只在 250W 下净赚；150W 功耗墙下 `QSA_SPLIT=1` 仍是负收益，生产保持 0（`BENCH.md` §8）。
+  注意：修复在 250W 下净赚（`BENCH.md` §8.1）；150W 下"QSA_SPLIT=1 净负"是 12-15 q4kxl 引擎的旧结论，
+  **12-17 引擎（qkv_segs 等）优化后 150W + QSA_SPLIT=1 已是生产基线**（decode 207~220 tok/s，`BENCH.md` §9）。
 - 不改模型结构/量化方案（只用 Unsloth UD-IQ4_NL / UD-Q4_K_XL + 自转 PLE/MTP）
 - `SRC/` 除上表 #6/#7/#8 列出的文件外保持与上游一致，便于 `git diff` 对齐上游更新
 

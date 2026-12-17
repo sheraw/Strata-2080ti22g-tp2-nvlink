@@ -199,6 +199,7 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_mmvq(const char* __restrict__ 
 #include "dense.cuh"
 #include "moe.cuh"
 #include "moe_q4k.cuh"
+#include "moe_q6k.cuh"
 
 // ---------------------------------------------------------------- f32 matrix x vectors (router, alpha / beta, gates)
 // y[t][row] = W[row] . x[t]: a warp per row (WPR = 1) or a block per row (WPR = 4 warps, the columns split), n = N
@@ -2197,6 +2198,10 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
             else gu_q4k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
             break;
         case T_Q5_K: moe_launch<T_Q5_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+        case T_Q6_K:
+            if (down) moe_launch<T_Q6_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T);
+            else gu_q6k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
+            break;  // 2026-12-17 Q6 特化：gate|up 走专用 kernel（moe_q6k.cuh），down 仍走通用路径
         case T_Q5_1: moe_launch<T_Q5_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_Q4_0: moe_launch<T_Q4_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_Q8_0: moe_launch<T_Q8_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
@@ -2245,6 +2250,7 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int 
     switch (A.type) {
         case T_Q4_K: gu_q4k_launch(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_Q5_K: gu_sd_launch<T_Q5_K>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+        case T_Q6_K: gu_q6k_launch(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;  // 2026-12-17 Q6 特化
         case T_Q5_1: gu_sd_launch<T_Q5_1>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_Q4_0: gu_sd_launch<T_Q4_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_Q8_0: gu_sd_launch<T_Q8_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
@@ -2272,6 +2278,14 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
             }
             break;
         case T_Q5_K: moe_launch_big<T_Q5_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+        case T_Q6_K:
+            if (down) moe_launch_big<T_Q6_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s);
+            else {
+                if (w.ncols != N || w.row_a != (size_t) N / 256 * 210) throw std::runtime_error("moe gate|up q6_K: row layout");
+                k_moe_gu_q6k_big<<<dim3((w.nrows + Q6K_ROWS - 1) / Q6K_ROWS, njobs_cap), Q6K_THREADS, 0, s>>>(
+                    w, jobs, njobs, (const block_q8_1*) in, (float*) out);
+            }
+            break;  // 2026-12-17 Q6 特化（FNX_PF_MOE_Q8=1 走此表）
         case T_Q5_1: moe_launch_big<T_Q5_1>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_Q4_0: moe_launch_big<T_Q4_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_Q8_0: moe_launch_big<T_Q8_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
@@ -2351,9 +2365,9 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
     const block_q8_1* yq = (const block_q8_1*) y;
     cudaStream_t s = (cudaStream_t) st;
     // rows per warp: four for big matrices (activation loads shared by more rows), one when that leaves few blocks. The
-    // segmented variant only for its one use, q/k/v (8192 rows and more): fewer kernels to compile
+    // segmented variant serves q/k/v in one launch; the row count is a runtime argument, so the fused q|k|v (4608 rows on
+    // the two-card split: 4096 q + 256 k + 256 v) runs here too, four rows a warp (144 blocks of 256 threads).
     if constexpr (SEG) {
-        if (rows < 8192) throw std::runtime_error("q8s_gemv_segs: compiled for 8192 rows or more (q, k and v)");
 #if FNX_Q4LITE
         if (T > 8) q8s_launch<4, SEG, 128, 4>(g, rows, cols, yq, T, s);   // probe-q8s: rows >= 8192, T > 8 (same bits)
         else

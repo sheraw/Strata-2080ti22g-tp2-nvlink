@@ -179,7 +179,7 @@ template <int T> __device__ __forceinline__ void shexp_up_block(const ShexpUp& s
 }
 // this block's share (q8s blocks bx0, bx0 + nbx, ...) of the down rows, after the swiglu made in shared memory as
 // k_swiglu_stacked makes its split twin
-template <int T> __device__ void shexp_down_blocks(const ShexpDown& s, int bx0, int nbx) {
+template <int T, int THREADS = Q8S_THREADS> __device__ void shexp_down_blocks(const ShexpDown& s, int bx0, int nbx) {
     __shared__ __align__(16) int8_t tq[T * SH_MAXF];
     __shared__ float td[T * (SH_MAXF / 32)];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = s.ffs / 32;
@@ -192,8 +192,8 @@ template <int T> __device__ void shexp_down_blocks(const ShexpDown& s, int bx0, 
         if (lane == 0) td[t * nb + b] = __half2float(__float2half(d));
     }
     __syncthreads();
-    const int nqb = (s.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
-    for (int bx = bx0; bx < nqb; bx += nbx) q8s_block<T, 1, true, false>(s.w, s.rows, s.ffs, nullptr, tq, td, bx);
+    const int nqb = (s.rows + THREADS / 32 - 1) / (THREADS / 32);
+    for (int bx = bx0; bx < nqb; bx += nbx) q8s_block<T, 1, true, false, THREADS>(s.w, s.rows, s.ffs, nullptr, tq, td, bx);
 }
 
 }  // namespace

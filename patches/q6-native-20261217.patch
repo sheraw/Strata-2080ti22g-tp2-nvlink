@@ -1,0 +1,742 @@
+--- a/engine/src/split/src/dense.cuh
++++ b/engine/src/split/src/dense.cuh
+@@ -179,7 +179,7 @@
+ }
+ // this block's share (q8s blocks bx0, bx0 + nbx, ...) of the down rows, after the swiglu made in shared memory as
+ // k_swiglu_stacked makes its split twin
+-template <int T> __device__ void shexp_down_blocks(const ShexpDown& s, int bx0, int nbx) {
++template <int T, int THREADS = Q8S_THREADS> __device__ void shexp_down_blocks(const ShexpDown& s, int bx0, int nbx) {
+     __shared__ __align__(16) int8_t tq[T * SH_MAXF];
+     __shared__ float td[T * (SH_MAXF / 32)];
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = s.ffs / 32;
+@@ -192,8 +192,8 @@
+         if (lane == 0) td[t * nb + b] = __half2float(__float2half(d));
+     }
+     __syncthreads();
+-    const int nqb = (s.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
+-    for (int bx = bx0; bx < nqb; bx += nbx) q8s_block<T, 1, true, false>(s.w, s.rows, s.ffs, nullptr, tq, td, bx);
++    const int nqb = (s.rows + THREADS / 32 - 1) / (THREADS / 32);
++    for (int bx = bx0; bx < nqb; bx += nbx) q8s_block<T, 1, true, false, THREADS>(s.w, s.rows, s.ffs, nullptr, tq, td, bx);
+ }
+ 
+ }  // namespace
+--- a/engine/src/split/src/engine.cu
++++ b/engine/src/split/src/engine.cu
+@@ -6,6 +6,7 @@
+ #include "env.hpp"
+ #include "peer_probe.hpp"
+ #include "pf_pick.hpp"
++#include "optime.hpp"
+ 
+ #include <cuda_runtime.h>
+ #ifndef _WIN32
+@@ -30,6 +31,9 @@
+ 
+ namespace fnx {
+ 
++// FNX_OP_TIME: CUDA-event timing of one window's operators (optime.hpp), eager windows only
++#define OPT_BEGIN(name) do { if (fnx::optime::prof()) fnx::optime::begin(name, b.st); } while (0)
++#define OPT_END() do { if (fnx::optime::prof()) fnx::optime::end(b.st); } while (0)
+ 
+ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
+@@ -942,29 +946,46 @@
+     else mmvq(W, 0, b.dense[T], nullptr, 1, y, out, W.n_out, b.st);
+ }
+ 
++// q, k and v of one attention layer in a single segmented Q8_0 launch instead of three q8s_gemv: the three matrices
++// have one width and the same q8_1 rows, so the fused launch gives each output exactly what that matrix alone would
++// (the per-row dot is the same arithmetic). False when they are not all Q8_0 of the same width, and the caller falls
++// back to projecting them one by one.
++static bool qkv_segs(const LayerW& L, const void* xq, float* qg, float* k, float* v, int T, void* st) {
++    if (!L.wq.s.q || !L.wk.s.q || !L.wv.s.q || L.wq.n_in != L.wk.n_in || L.wq.n_in != L.wv.n_in) return false;
++    const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
++    const int rows[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
++    float* const outs[3] = {qg, k, v};
++    q8s_gemv_segs(ws, rows, outs, rows, 3, L.wq.n_in, xq, T, st);
++    return true;
++}
++
+ // an attention layer's mixer after its hc read (mixed in b.xq): q/k/v, the window's K/V into kc/vc at ctl[0], the
+ // attention, the output projection into b.bo_a
+ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
+                        uint16_t* qsa_ring, uint16_t* qsa_pooled, int call) {
+     // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are)
++    OPT_BEGIN("qsa");
+     if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+     qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
+         b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
+-    if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
+-        L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {   // q, k and v in one launch (compiled for 8192 rows and more)
+-        const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
+-        const int rows[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
+-        float* const outs[3] = {b.qg, b.k, b.v};
+-        q8s_gemv_segs(ws, rows, outs, rows, 3, L.wq.n_in, b.xq, T, b.st);
+-    } else {
++    OPT_END();
++    OPT_BEGIN("attn_qkv");
++    if (!qkv_segs(L, b.xq, b.qg, b.k, b.v, T, b.st)) {
+         dense(L.wq, b.xq, b.qg, b, T);
+         dense(L.wk, b.xq, b.k, b, T);
+         dense(L.wv, b.xq, b.v, b, T);
+     }
++    OPT_END();
++    OPT_BEGIN("attn_prep");
+     attn_prep_append(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
++    OPT_END();
++    OPT_BEGIN("attn");
+     attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells);
++    OPT_END();
++    OPT_BEGIN("attn_wo");
+     quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
+     dense(L.wo, b.xq, b.bo_a, b, T);
++    OPT_END();
+ }
+ 
+ // the FFN half: the hc read with the attention half's write folded in, the shared expert (in the router's and the
+@@ -972,12 +993,14 @@
+ // experts, the weighted sum across the cards into b.bo_f
+ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl) {
+     const int P = T * TOPK, ffs = w.ff1 - w.ff0;
++    OPT_BEGIN("hc_ffn");
+     hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq);
++    OPT_END();
+     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed
+     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
+     // (every expert type moe_gate_up handles; FNX_SH_FUSE=0 puts the non-Q4_K types back on the second stream)
+     static const bool sh_all = env_int("FNX_SH_FUSE", 1) != 0;
+-    const bool sh_in = (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
++    const bool sh_in = (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S || L.gu_e.type == T_Q6_K))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
+     if (!sh_in) {
+         ck(cudaEventRecord(b.fork, b.st), "fork");
+         ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
+@@ -991,8 +1014,10 @@
+     // the slots as they were, so with it the plan runs after, in moe_cache)
+     const bool live = cache_live() && lyr >= 0 && lyr < NL;
+     const bool plan_in_router = live && !b.probe_cnt;
++    OPT_BEGIN("router");
+     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
+                  lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu);
++    OPT_END();
+     if (const int l = lyr; l >= 0 && l < NL) {
+         if (b.route_cnt) route_count(b.topi, P, b.route_cnt + (size_t) l * NEXP, b.st);
+         if (b.route_trace) fnx::route_trace(b.topi, P, l, b.route_trace, b.route_trace_len, b.route_trace_cap, b.st);
+@@ -1008,15 +1033,21 @@
+         // the planned experts copied into their slots before the MoE kernels read the layer's tables
+         if (live) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs);
+     }
++    OPT_BEGIN("moe_gu");
+     if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
+     else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
++    OPT_END();
++    OPT_BEGIN("moe_down");
+     moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
++    OPT_END();
+     if (!sh_in) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
+     RingMoe m;
+     m.part = b.part;
+     m.topw = b.topw;
+     m.logits = b.logits;
++    OPT_BEGIN("ring_ffn");
+     ring_sum(b.ring, b.bo_f, T, (const unsigned*) (ctl + 1), call, b.st, m);
++    OPT_END();
+ }
+ 
+ // every card's work for one window of T rows, in stream order (captured into a graph unless dumping)
+@@ -1047,10 +1078,13 @@
+                 ple_post(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv,
+                          b.ple_hist, b.ple_hsnap, T, eps, b.st, b.ple_key + (size_t) MAXT * D);
+             }
++            OPT_BEGIN("hc_attn");
+             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
++            OPT_END();
+             if (!is_attn(l)) {
+                 const int nv = w.nv(), ch = w.conv_ch();
++                OPT_BEGIN("gdn_qkvz");
+                 // ab beside qkvz in one launch (a fork and a join: ~5 us more; compiled for 4096..8191 rows)
+                 if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096 && L.qkvz.n_out < 8192) {
+                     q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
+@@ -1062,13 +1096,20 @@
+                     dense(L.qkvz, b.xq, b.qkvz, b, T);
+                     ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
+                 }
++                OPT_END();
++                OPT_BEGIN("gdn_core");
+                 gdn_core(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl, b.gdn_scratch, b.snap[l],
+                          b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st);
++                OPT_END();
++                OPT_BEGIN("gdn_out");
+                 dense(L.ssm_out, b.xq, b.bo_a, b, T);
++                OPT_END();
+             } else {
+                 attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l);
+             }
++            OPT_BEGIN("ring_attn");
+             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
++            OPT_END();
+         });
+         ++call;
+         dd("hc_mixed", l, cb_[0]->mixed, N);
+@@ -1084,9 +1125,15 @@
+     }
+     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
+     each([&](int c, CardBuf& b, const CardW& w) {
++        OPT_BEGIN("head_hc");
+         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
++        OPT_END();
++        OPT_BEGIN("head_dense");
+         dense(w.out, b.xq, b.head_logits, b, T);
++        OPT_END();
++        OPT_BEGIN("head_argmax");
+         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
++        OPT_END();
+     });
+     dd("result_norm", -1, cb_[0]->mixed, N);
+ }
+@@ -1132,9 +1179,11 @@
+             } else {
+                 if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
+-                dense(L.wq, b.xq, b.qg, b, T);
+-                dense(L.wk, b.xq, b.k, b, T);
+-                dense(L.wv, b.xq, b.v, b, T);
++                if (!qkv_segs(L, b.xq, b.qg, b.k, b.v, T, b.st)) {
++                    dense(L.wq, b.xq, b.qg, b, T);
++                    dense(L.wk, b.xq, b.k, b, T);
++                    dense(L.wv, b.xq, b.v, b, T);
++                }
+                 const int mp = max_ctx_ / 4;
+                 for (int r = 0; r < T; ++r) {
+                     const LaneDev& LD = b.lanes[(size_t) lanes[r]];
+@@ -1217,9 +1266,11 @@
+             } else {
+                 if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
+-                dense(L.wq, b.xq, b.qg, b, T);
+-                dense(L.wk, b.xq, b.k, b, T);
+-                dense(L.wv, b.xq, b.v, b, T);
++                if (!qkv_segs(L, b.xq, b.qg, b.k, b.v, T, b.st)) {
++                    dense(L.wq, b.xq, b.qg, b, T);
++                    dense(L.wk, b.xq, b.k, b, T);
++                    dense(L.wv, b.xq, b.v, b, T);
++                }
+                 const int mp = max_ctx_ / 4;
+                 for (int i = 0; i < nl; ++i) {
+                     const LaneDev& LD = b.lanes[(size_t) lanes[i]];
+@@ -1419,9 +1470,11 @@
+         // the attention as a batched window does it, on the draft layer's slot of the pool
+         if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+         else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
+-        dense(L.wq, b.xq, b.qg, b, T);
+-        dense(L.wk, b.xq, b.k, b, T);
+-        dense(L.wv, b.xq, b.v, b, T);
++        if (!qkv_segs(L, b.xq, b.qg, b.k, b.v, T, b.st)) {
++            dense(L.wq, b.xq, b.qg, b, T);
++            dense(L.wk, b.xq, b.k, b, T);
++            dense(L.wv, b.xq, b.v, b, T);
++        }
+         for (int i = 0; i < nl; ++i) {
+             const LaneDev& LD = b.lanes[(size_t) reqs[(size_t) i].lane];
+             KvPages pg = b.pg;
+--- a/engine/src/split/src/engine_common.cu
++++ b/engine/src/split/src/engine_common.cu
+@@ -1,6 +1,7 @@
+ // The parts of the Engine (engine.hpp) that do not depend on the model, for every model's build: see engine_parts.hpp.
+ #include "engine_parts.hpp"
+ #include "env.hpp"
++#include "optime.hpp"
+ 
+ #include <cuda_runtime.h>
+ #ifdef _WIN32
+@@ -26,6 +27,13 @@
+ 
+ namespace fnx {
+ 
++namespace optime {
++State& state() {
++    static State s;
++    return s;
++}
++}
++
+ void ck(cudaError_t e, const char* what) {
+     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+ }
+@@ -842,7 +850,9 @@
+         ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
+         ck(cudaEventRecord(b.ev1, b.st), "event");
+     };
+-    if (dump || std::getenv("FNX_EAGER") != nullptr) {
++    const bool eager = dump || std::getenv("FNX_EAGER") != nullptr;
++    if (eager) {
++        fnx::optime::begin_frame(cb_[0]->dev);
+         each(upload);
+         dump_dev("R0", -1, cb_[0]->R, T, ROW_W);
+         enqueue(T, true);
+@@ -894,6 +904,7 @@
+     last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+     last_embed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+     last_gpu_ms = gpu_ms;
++    if (eager) fnx::optime::end_frame(gpu_ms);
+     return out;
+ }
+ 
+--- a/engine/src/split/src/kernels.cu
++++ b/engine/src/split/src/kernels.cu
+@@ -199,6 +199,7 @@
+ #include "dense.cuh"
+ #include "moe.cuh"
+ #include "moe_q4k.cuh"
++#include "moe_q6k.cuh"
+ 
+ // ---------------------------------------------------------------- f32 matrix x vectors (router, alpha / beta, gates)
+ // y[t][row] = W[row] . x[t]: a warp per row (WPR = 1) or a block per row (WPR = 4 warps, the columns split), n = N
+@@ -2197,6 +2198,10 @@
+             else gu_q4k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
+             break;
+         case T_Q5_K: moe_launch<T_Q5_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
++        case T_Q6_K:
++            if (down) moe_launch<T_Q6_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T);
++            else gu_q6k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
++            break;  // 2026-12-17 Q6 特化：gate|up 走专用 kernel（moe_q6k.cuh），down 仍走通用路径
+         case T_Q5_1: moe_launch<T_Q5_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+         case T_Q4_0: moe_launch<T_Q4_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+         case T_Q8_0: moe_launch<T_Q8_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+@@ -2245,6 +2250,7 @@
+     switch (A.type) {
+         case T_Q4_K: gu_q4k_launch(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+         case T_Q5_K: gu_sd_launch<T_Q5_K>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
++        case T_Q6_K: gu_q6k_launch(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;  // 2026-12-17 Q6 特化
+         case T_Q5_1: gu_sd_launch<T_Q5_1>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+         case T_Q4_0: gu_sd_launch<T_Q4_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+         case T_Q8_0: gu_sd_launch<T_Q8_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+@@ -2272,6 +2278,14 @@
+             }
+             break;
+         case T_Q5_K: moe_launch_big<T_Q5_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
++        case T_Q6_K:
++            if (down) moe_launch_big<T_Q6_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s);
++            else {
++                if (w.ncols != N || w.row_a != (size_t) N / 256 * 210) throw std::runtime_error("moe gate|up q6_K: row layout");
++                k_moe_gu_q6k_big<<<dim3((w.nrows + Q6K_ROWS - 1) / Q6K_ROWS, njobs_cap), Q6K_THREADS, 0, s>>>(
++                    w, jobs, njobs, (const block_q8_1*) in, (float*) out);
++            }
++            break;  // 2026-12-17 Q6 特化（FNX_PF_MOE_Q8=1 走此表）
+         case T_Q5_1: moe_launch_big<T_Q5_1>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+         case T_Q4_0: moe_launch_big<T_Q4_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+         case T_Q8_0: moe_launch_big<T_Q8_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+@@ -2351,9 +2365,9 @@
+     const block_q8_1* yq = (const block_q8_1*) y;
+     cudaStream_t s = (cudaStream_t) st;
+     // rows per warp: four for big matrices (activation loads shared by more rows), one when that leaves few blocks. The
+-    // segmented variant only for its one use, q/k/v (8192 rows and more): fewer kernels to compile
++    // segmented variant serves q/k/v in one launch; the row count is a runtime argument, so the fused q|k|v (4608 rows on
++    // the two-card split: 4096 q + 256 k + 256 v) runs here too, four rows a warp (144 blocks of 256 threads).
+     if constexpr (SEG) {
+-        if (rows < 8192) throw std::runtime_error("q8s_gemv_segs: compiled for 8192 rows or more (q, k and v)");
+ #if FNX_Q4LITE
+         if (T > 8) q8s_launch<4, SEG, 128, 4>(g, rows, cols, yq, T, s);   // probe-q8s: rows >= 8192, T > 8 (same bits)
+         else
+--- a/engine/src/split/src/model.cpp
++++ b/engine/src/split/src/model.cpp
+@@ -1284,7 +1284,7 @@
+ // the cards (the app's rule, strata_control/split_engine.py, refuses it earlier; this is the same check for a start that skipped the rule). The
+ // server then starts the normal layer split. Q2_0 is not listed: the Gguf has already repacked it to Q4_0.
+ static void check_supported(const Gguf& g) {
+-    const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S};
++    const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q5_1, T_Q6_K, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S};
+     for (const auto& kv : g.tensors()) {
+         const std::string& n = kv.first;
+         if (n.find("_exps.weight") == std::string::npos || n.find("shexp") != std::string::npos) continue;
+--- a/engine/src/split/src/moe_mma.cu
++++ b/engine/src/split/src/moe_mma.cu
+@@ -40,6 +40,7 @@
+     switch (A.type) {
+         case T_Q4_K: mma_launch<T_Q4_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
+         case T_Q5_K: mma_launch<T_Q5_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
++        case T_Q6_K: mma_launch<T_Q6_K>(w, jobs, njobs, njobs_cap, x, out, s); break;  // 2026-12-17 Q6 特化（MmTile<T_Q6_K>）
+         case T_Q5_1: mma_launch<T_Q5_1>(w, jobs, njobs, njobs_cap, x, out, s); break;
+         case T_Q8_0: mma_launch<T_Q8_0>(w, jobs, njobs, njobs_cap, x, out, s); break;
+         case T_Q4_0: mma_launch<T_Q4_0>(w, jobs, njobs, njobs_cap, x, out, s); break;
+--- a/engine/src/split/src/moe_mma.cuh
++++ b/engine/src/split/src/moe_mma.cuh
+@@ -134,6 +134,76 @@
+     }
+     __device__ __forceinline__ void put(int k0, int, __half* sw) const { mm_put_k<true>(hd, qv, hv, live, k0, sw); }
+ };
++// Q6_K blocks are 210 bytes (not a multiple of 16, unlike Q4_K 144 / Q5_K 176): a uint4 load at an odd block
++// offset is misaligned (cublas gemm 13 surfaced from the warm-up prefill). Two aligned 16-byte windows + shifts:
++// vectorized (v13's byte loop cost ~7% prefill).
++__device__ __forceinline__ uint4 mm_loadu4(const uint8_t* p) {
++    const uintptr_t a = (uintptr_t) p;
++    const uint32_t* q = reinterpret_cast<const uint32_t*>(a & ~(uintptr_t) 15);
++    uint32_t w[8];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) w[i] = q[i];
++    const int s = (int) (a & 15);
++    auto get = [&](int i) -> uint32_t {
++        const int bit = s * 8 + i * 32, wi = bit / 32, sh = bit % 32;
++        return sh ? ((w[wi] >> sh) | (w[wi + 1] << (32 - sh))) : w[wi];
++    };
++    return make_uint4(get(0), get(1), get(2), get(3));
++}
++// Q6_K (2026-12-17): 210-byte blocks: ql[128] low 4 bits, qh[64] high 2 bits in 4 two-bit fields per byte,
++// scales[16] one per 16-value sub-block, d f16. A 64-column step is two 32-value groups of the same nibble half;
++// the two MM_TPR threads take 16 values each (l0 = 16 * i) of both groups.
++template <> struct MmTile<T_Q6_K> {
++    uint4 qla, qlb, qh;   // ql[l0..l0+15], ql[32+l0..], qh[l0..l0+15] of this step
++    float d; int8_t s0, s1; bool live;
++    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int) {
++        const int r = mm_kq_row(), i = mm_kq_part(), row = row0 + r, l0 = 16 * i;
++        live = row < nrows;
++        if (live) {
++            const int n = (k0 % 256) / 128, s = (k0 % 128) / 64;
++            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * 210;
++            qla = mm_loadu4(b + n * 64 + l0);
++            qlb = mm_loadu4(b + n * 64 + 32 + l0);
++            qh  = mm_loadu4(b + 128 + n * 32 + l0);
++            const int8_t* sc = (const int8_t*) b + 192 + n * 8 + 4 * s + i;
++            s0 = sc[0]; s1 = sc[2];
++            d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(b + 208)));
++        }
++    }
++    __device__ __forceinline__ void put(int k0, int, __half* sw) const {
++        const int r = mm_kq_row(), i = mm_kq_part(), l0 = 16 * i;
++        const int s = (k0 % 128) / 64;
++        __half2 lo[8], hi[8];
++        if (live) {
++            const __half2 ds0 = __float2half2_rn(d * s0), ds1 = __float2half2_rn(d * s1);
++            const __half2 m0 = __float2half2_rn(-32.f * d * s0), m1 = __float2half2_rn(-32.f * d * s1);
++            const uint32_t q[4] = {qla.x, qla.y, qla.z, qla.w}, q2[4] = {qlb.x, qlb.y, qlb.z, qlb.w};
++            const uint32_t h[4] = {qh.x, qh.y, qh.z, qh.w};
++            const __half2 k = mm_k1024();
++#pragma unroll
++            for (int w = 0; w < 4; ++w) {
++                uint32_t a = s ? ((q[w] >> 4) & 0x0F0F0F0Fu) : (q[w] & 0x0F0F0F0Fu);
++                uint32_t b = s ? ((q2[w] >> 4) & 0x0F0F0F0Fu) : (q2[w] & 0x0F0F0F0Fu);
++                const int sh = 4 * s;
++                a |= ((h[w] >> sh) & 0x03030303u) << 4;
++                b |= ((h[w] >> (sh + 2)) & 0x03030303u) << 4;
++                __half2 x0, x1;
++                mm_bytes_h2(a, k, x0, x1);
++                lo[2 * w] = __hfma2(x0, ds0, m0);
++                lo[2 * w + 1] = __hfma2(x1, ds0, m0);
++                mm_bytes_h2(b, k, x0, x1);
++                hi[2 * w] = __hfma2(x0, ds1, m1);
++                hi[2 * w + 1] = __hfma2(x1, ds1, m1);
++            }
++        } else {
++#pragma unroll
++            for (int l = 0; l < 8; ++l) lo[l] = hi[l] = __float2half2_rn(0.f);
++        }
++        __half* dst = sw + r * MM_LD + l0;
++        mm_store8(dst, lo);
++        mm_store8(dst + 32, hi);
++    }
++};
+ template <> struct MmTile<T_Q5_1> {
+     uint2 v[3];
+     bool live, item;
+--- a/engine/src/split/tools/sfnx.cpp
++++ b/engine/src/split/tools/sfnx.cpp
+@@ -867,6 +867,10 @@
+                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,
+                      st.generated * 1000.0 / std::max(1.0, st.decode_ms), st.drafts_accepted, st.drafts_offered, st.rounds, st.lookup_rounds,
+                      st.decode_ms / std::max(1, st.rounds));
++        if (fnx::env_flag("FNX_DECODE_STATS"))
++            std::fprintf(stderr, "sfnx: decode stats: verify wall %.1f gpu %.1f launch %.1f | draft %.1f gpu %.1f calls %d | commit %.1f | host rest %.1f | %d rounds\n",
++                         st.verify_ms, st.verify_gpu_ms, st.launch_ms, st.draft_ms, st.draft_gpu_ms, st.draft_calls, st.commit_ms,
++                         st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms, st.rounds);
+         slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
+         save_routes();
+     }
+--- a/engine/src/split/src/moe_q6k.cuh
++++ b/engine/src/split/src/moe_q6k.cuh
+@@ -0,0 +1,140 @@
++// Expert gate|up for Q6_K weights (included by kernels.cu after moe.cuh and moe_q4k.cuh). One lane takes one iqs of
++// every 256-value block of a row: all eight 210-byte blocks (ql[128], qh[64], scales[16], d f16) are loaded into
++// registers before the token loop, which is unrolled like the generic path. The dot and the reduction are the generic
++// vec_dot_q6_K_q8_1 / job_store arithmetic in the same order, so the answers are the same bits as
++// moe_launch<T_Q6_K>:
++//   * the generic path calls vec_dot_q6_K_q8_1 for every block inside every token's loop (job_rows), re-reading the
++//     row from L2 for each token: 2048 columns x 8 blocks + 210 bytes/block > 1 row of L2 slices, and the per-token
++//     scalar loop keeps the row's blocks in the load queue.  The probe (strata-build/probe-q6/bench3, 2x RTX 2080 Ti,
++//     2026-12-17, 512x2048 rows, 256 experts, T=1..16) measured the generic path against this kernel:
++//     T=1 20.1 -> 18.6 us, T=4 67.0 -> 62.1, T=6 133.7 -> 88.9, T=8 253.5 -> 112.4, T=16 790.7 -> 187.2 us
++//     (same bits, ndiff=0 at every T); 32 lanes a row / 128-thread blocks beat 256-thread blocks and 8/16-lane rows.
++//   * a 210-byte block is 4-byte aligned only on even blocks (210 % 4 = 2): odd blocks read 32 bits as two 16-bit
++//     loads, as get_int_b2 does.
++namespace {
++
++constexpr int Q6K_THREADS = 128, Q6K_LPR = 32, Q6K_ROWS = Q6K_THREADS / Q6K_LPR;
++constexpr int Q6K_NB = N / 256;   // 256-value blocks a row
++
++// 4 bytes at p; a4: p is 4-byte aligned (even blocks)
++__device__ __forceinline__ int q6k_ld32(const char* p, bool a4) {
++    if (a4) return *reinterpret_cast<const int*>(p);
++    const unsigned short* q = reinterpret_cast<const unsigned short*>(p);
++    return (int) ((unsigned) q[0] | ((unsigned) q[1] << 16));
++}
++
++// one lane's iqs (0..31) contribution to row [0, N): all Q6K_NB blocks' weights held, then each token's dots in
++// block order. tmp[j] sums the blocks as the generic job_rows<T_Q6_K, 32, TT> does: tmp[j] += d * sumf with
++// sumf = 0; sumf += d8[0] * (dp4a(vi0, u0) * sc0); sumf += d8[1] * (dp4a(vi1, u1) * sc1).
++template <int TT>
++__device__ __forceinline__ void q6k_row(const char* wrow, int iqs, int n, const block_q8_1* y, const int* ys, int y_stride,
++                                        float* tmp) {
++    const int bo = 4 * (iqs / 16) + (iqs % 16) / 8;                  // bq8_offset
++    const int vsh = 2 * ((iqs % 16) / 8);                            // vh_shift
++    const int qlo = 4 * iqs;                                         // get_int_b2(ql, iqs)
++    const int qho = 32 * (iqs / 16) + 4 * (iqs % 8);                 // get_int_b2(qh, ...)
++    const int soff = 8 * (iqs / 16) + (iqs % 16) / 4;                // scale_offset
++    const int qw = iqs % 8;                                          // get_int_b4(..., iqs % QI8_1)
++    int ql[Q6K_NB], qh[Q6K_NB], sc0[Q6K_NB], sc1[Q6K_NB];
++    float dd[Q6K_NB];
++#pragma unroll
++    for (int b = 0; b < Q6K_NB; ++b) {
++        const char* p = wrow + (size_t) b * 210;
++        const bool a4 = (b & 1) == 0;
++        const signed char* sc = reinterpret_cast<const signed char*>(p + 192);
++        ql[b] = q6k_ld32(p + qlo, a4);
++        qh[b] = q6k_ld32(p + 128 + qho, a4);
++        sc0[b] = sc[soff];
++        sc1[b] = sc[soff + 4];
++        dd[b] = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(p + 208)));
++    }
++#pragma unroll
++    for (int j = 0; j < TT; ++j) {
++        if (j >= n) break;
++        const block_q8_1* yb = y + (size_t) ys[j] * y_stride;
++#pragma unroll
++        for (int b = 0; b < Q6K_NB; ++b) {
++            const block_q8_1* ybb = yb + b * 8;
++            const int u0 = reinterpret_cast<const int*>(ybb[bo].qs)[qw];
++            const int u1 = reinterpret_cast<const int*>(ybb[bo + 2].qs)[qw];
++            const float d80 = __low2float(ybb[bo].ds), d81 = __low2float(ybb[bo + 2].ds);
++            const int vl = ql[b], vh = qh[b] >> vsh;
++            const int vi0 = qd_vsubss4((vl & 0x0F0F0F0F) | ((vh << 4) & 0x30303030), 0x20202020);
++            const int vi1 = qd_vsubss4(((vl >> 4) & 0x0F0F0F0F) | (((vh >> 4) << 4) & 0x30303030), 0x20202020);
++            float sf = 0.0f;
++            sf += d80 * (float) (qd_dp4a(vi0, u0, 0) * sc0[b]);
++            sf += d81 * (float) (qd_dp4a(vi1, u1, 0) * sc1[b]);
++            tmp[j] += dd[b] * sf;
++        }
++    }
++}
++
++// sd.rows: the launch's first sd_rows rows of blocks make the shared expert's swiglu and down (shexp_down_blocks,
++// 128-thread blocks: its q8s_block runs THREADS/32 rows a block), first so they start first
++template <int TT>
++__global__ void __launch_bounds__(Q6K_THREADS) k_moe_gu_q6k(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
++                                                           const block_q8_1* __restrict__ y, float* __restrict__ out, const ShexpDown sd,
++                                                           int sd_rows) {
++    if ((int) blockIdx.y < sd_rows) {
++        shexp_down_blocks<TT, Q6K_THREADS>(sd, blockIdx.y * gridDim.x + blockIdx.x, sd_rows * gridDim.x);
++        return;
++    }
++    const int ji = blockIdx.y - sd_rows;
++    if (ji >= *njobs) return;
++    __shared__ Job jb;
++    if (threadIdx.x == 0) jb = jobs[ji];
++    __syncthreads();
++    const int row = blockIdx.x * Q6K_ROWS + threadIdx.x / Q6K_LPR, iqs = threadIdx.x % Q6K_LPR;
++    const bool live = row < w.nrows;
++    float tmp[TT] = {};
++    if (live) q6k_row<TT>(moe_expert(w, jb.w) + (size_t) row * w.row_a, iqs, jb.n, y, jb.y, N / 32, tmp);
++    job_store<Q6K_LPR, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
++}
++
++// k_moe_gu_q6k for BigJobs: the job's pairs MAXT at a time through the row
++__global__ void __launch_bounds__(Q6K_THREADS) k_moe_gu_q6k_big(MoeW w, const BigJob* __restrict__ jobs, const int* __restrict__ njobs,
++                                                              const block_q8_1* __restrict__ y, float* __restrict__ out) {
++    const int ji = blockIdx.y;
++    if (ji >= *njobs) return;
++    __shared__ BigJob jb;
++    load_bigjob(jb, jobs + ji);
++    const int row = blockIdx.x * Q6K_ROWS + threadIdx.x / Q6K_LPR, iqs = threadIdx.x % Q6K_LPR;
++    const bool live = row < w.nrows;
++    const int r = live ? row : 0;
++#pragma unroll 1
++    for (int b0 = 0; b0 < jb.n; b0 += MAXT) {
++        const int nb = min(MAXT, jb.n - b0);
++        float tmp[MAXT] = {};
++        if (live) q6k_row<MAXT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, iqs, nb, y, jb.y + b0, N / 32, tmp);
++        job_store<Q6K_LPR>(tmp, nb, live, row, jb.out + b0, out, w.nrows);
++    }
++}
++
++void gu_q6k_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* y, float* out,
++                   cudaStream_t s, const ShexpDown& sd = ShexpDown{}) {
++    if (w.ncols != N || w.row_a != (size_t) N / 256 * 210) throw std::runtime_error("moe gate|up q6_K: row layout");
++    const int gx = (w.nrows + Q6K_ROWS - 1) / Q6K_ROWS, sd_blocks = (sd.rows + Q6K_THREADS / 32 - 1) / (Q6K_THREADS / 32);
++    const int sd_rows = sd.rows ? (sd_blocks + gx - 1) / gx : 0;
++    const dim3 grid(gx, njobs_max + sd_rows);
++    switch (T) {
++        case 1: k_moe_gu_q6k<1><<<grid, Q6K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 2: k_moe_gu_q6k<2><<<grid, Q6K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 3: k_moe_gu_q6k<3><<<grid, Q6K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 4: k_moe_gu_q6k<4><<<grid, Q6K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 5: k_moe_gu_q6k<5><<<grid, Q6K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 6: k_moe_gu_q6k<6><<<grid, Q6K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 7: k_moe_gu_q6k<7><<<grid, Q6K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 8: k_moe_gu_q6k<8><<<grid, Q6K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 9: k_moe_gu_q6k<9><<<grid, Q6K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 10: k_moe_gu_q6k<10><<<grid, Q6K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 11: k_moe_gu_q6k<11><<<grid, Q6K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 12: k_moe_gu_q6k<12><<<grid, Q6K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 13: k_moe_gu_q6k<13><<<grid, Q6K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 14: k_moe_gu_q6k<14><<<grid, Q6K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 15: k_moe_gu_q6k<15><<<grid, Q6K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        case 16: k_moe_gu_q6k<16><<<grid, Q6K_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
++        default: throw std::runtime_error("moe gate|up q6_K: T out of range");
++    }
++}
++
++}  // namespace
+--- a/engine/src/split/src/optime.hpp
++++ b/engine/src/split/src/optime.hpp
+@@ -0,0 +1,143 @@
++// FNX_OP_TIME=1: per-operator GPU timing of decode windows (card 0, CUDA events). Only active while an eager window
++// runs (FNX_EAGER=1, or a dump callback): events recorded during a graph capture replay without a time. Every
++// FNX_OP_TIME_W (default 100) windows it prints one mean-ms-per-window line per operator plus the window's total, and
++// resets. A per-op segment is wall time on the card's stream between two events: in eager mode it also holds any host
++// launch gap between the previous kernel's end and this one's start, so the small operators read high; the large ones
++// (heads, attention, routing, GDN, MoE) dominate and their relative shares stand.
++#pragma once
++#include <cuda_runtime.h>
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++namespace fnx {
++namespace optime {
++
++struct Pair {
++    cudaEvent_t a = nullptr, b = nullptr;
++    int dev = 0;
++};
++struct Seg {
++    std::string name;
++    int pair = 0, dev = 0;
++};
++struct Tot {
++    std::string name;
++    int dev = 0;
++    double ms = 0;
++    long n = 0;
++};
++struct State {
++    bool init = false, on = false, inwin = false;
++    int card = -1, nwin_pr = 100;
++    std::vector<Pair> pool;
++    std::vector<int> free_l[64];
++    std::vector<Seg> segs;
++    std::vector<Tot> tot;
++    int nw = 0;
++    double wall = 0;
++};
++State& state();   // one instance for all translation units (engine_common.cu)
++inline bool on() {
++    State& s = state();
++    if (!s.init) {
++        s.init = true;
++        const char* e = std::getenv("FNX_OP_TIME");
++        s.on = e != nullptr && e[0] != '\0' && e[0] != '0';
++        const char* w = std::getenv("FNX_OP_TIME_W");
++        if (w && std::atoi(w) > 0) s.nwin_pr = std::atoi(w);
++    }
++    return s.on;
++}
++// the current call is inside an eager window (both cards are profiled)
++inline bool prof() {
++    State& s = state();
++    return s.on && s.inwin;
++}
++inline void frame_end(double gpu_ms);
++inline void begin_frame(int dev) {
++    if (!on()) return;
++    State& s = state();
++    s.card = dev;
++    s.inwin = true;
++}
++inline void end_frame(double gpu_ms) {
++    State& s = state();
++    if (!s.on || !s.inwin) return;
++    s.inwin = false;
++    frame_end(gpu_ms);
++}
++inline int take_pair(int dev) {
++    State& s = state();
++    if (dev < 0 || dev >= 64) return -1;
++    if (!s.free_l[dev].empty()) {
++        const int i = s.free_l[dev].back();
++        s.free_l[dev].pop_back();
++        return i;
++    }
++    Pair p;
++    p.dev = dev;
++    if (cudaEventCreate(&p.a) != cudaSuccess || cudaEventCreate(&p.b) != cudaSuccess) return -1;
++    s.pool.push_back(p);
++    return (int) s.pool.size() - 1;
++}
++inline void begin(const char* name, cudaStream_t st) {
++    State& s = state();
++    int dev = 0;
++    cudaGetDevice(&dev);
++    const int i = take_pair(dev);
++    if (i < 0) return;
++    cudaEventRecord(s.pool[(size_t) i].a, st);
++    s.segs.push_back(Seg{name, i, dev});
++}
++inline void end(cudaStream_t st) {
++    State& s = state();
++    if (s.segs.empty()) return;
++    cudaEventRecord(s.pool[(size_t) s.segs.back().pair].b, st);
++}
++// called after the window's streams are done
++inline void frame_end(double gpu_ms) {
++    State& s = state();
++    if (!s.on) return;
++    int cur = -1;
++    cudaGetDevice(&cur);
++    for (const Seg& g : s.segs) {
++        if (g.dev != cur) cudaSetDevice(g.dev);
++        float ms = 0.f;
++        cudaEventElapsedTime(&ms, s.pool[(size_t) g.pair].a, s.pool[(size_t) g.pair].b);
++        cur = g.dev;
++        Tot* t = nullptr;
++        for (Tot& x : s.tot)
++            if (x.name == g.name && x.dev == g.dev) {
++                t = &x;
++                break;
++            }
++        if (!t) {
++            s.tot.push_back(Tot{g.name, g.dev, 0.0, 0});
++            t = &s.tot.back();
++        }
++        t->ms += ms;
++        ++t->n;
++        s.free_l[(size_t) g.dev].push_back(g.pair);
++    }
++    s.segs.clear();
++    ++s.nw;
++    s.wall += gpu_ms;
++    if (s.nw < s.nwin_pr) return;
++    std::vector<Tot> v = s.tot;
++    std::sort(v.begin(), v.end(), [](const Tot& a, const Tot& b) { return a.ms > b.ms; });
++    std::fprintf(stderr, "optime: %d windows, window gpu mean %.2f ms; per window (op: ms, calls):", s.nw, s.wall / s.nw);
++    double sum = 0;
++    for (const Tot& t : v) sum += t.ms / s.nw;
++    for (const Tot& t : v)
++        std::fprintf(stderr, " %s@%d: %.2f x%ld", t.name.c_str(), t.dev, t.ms / s.nw, t.n / s.nw);
++    std::fprintf(stderr, " | sum %.2f ms\n", sum);
++    s.tot.clear();
++    s.nw = 0;
++    s.wall = 0;
++}
++
++}  // namespace optime
++}  // namespace fnx

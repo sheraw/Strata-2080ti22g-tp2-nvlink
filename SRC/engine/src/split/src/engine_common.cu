@@ -1,6 +1,7 @@
 // The parts of the Engine (engine.hpp) that do not depend on the model, for every model's build: see engine_parts.hpp.
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "optime.hpp"
 
 #include <cuda_runtime.h>
 #ifdef _WIN32
@@ -25,6 +26,13 @@
 #include <thread>
 
 namespace fnx {
+
+namespace optime {
+State& state() {
+    static State s;
+    return s;
+}
+}
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -842,7 +850,9 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
         ck(cudaEventRecord(b.ev1, b.st), "event");
     };
-    if (dump || std::getenv("FNX_EAGER") != nullptr) {
+    const bool eager = dump || std::getenv("FNX_EAGER") != nullptr;
+    if (eager) {
+        fnx::optime::begin_frame(cb_[0]->dev);
         each(upload);
         dump_dev("R0", -1, cb_[0]->R, T, ROW_W);
         enqueue(T, true);
@@ -894,6 +904,7 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
     last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     last_embed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     last_gpu_ms = gpu_ms;
+    if (eager) fnx::optime::end_frame(gpu_ms);
     return out;
 }
 
