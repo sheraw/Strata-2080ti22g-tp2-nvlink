@@ -21,10 +21,10 @@ template <typename F> __device__ __forceinline__ F q8s_pick(int s, F a, F b, F c
 // SEG: the rows' segments looked up (q8s_gemv_segs); else one matrix, g's first segment, its row pointers made in the
 // loops as before (held per row in registers they cost the 16-row path ~30-80%)
 // block bx of the launch (a kernel of its own, or part of a launch shared with other work: k_q8s_ab)
-template <int T, int Q8S_R, bool SPLIT, bool SEG>
+template <int T, int Q8S_R, bool SPLIT, bool SEG, int THREADS = Q8S_THREADS, int TC = 4>
 __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, const block_q8_1* __restrict__ y,
                                           const int8_t* __restrict__ tq, const float* __restrict__ td, int bx) {
-    constexpr int Q8S_ROWS = Q8S_THREADS / 32 * Q8S_R;
+    constexpr int Q8S_ROWS = THREADS / 32 * Q8S_R;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = bx * Q8S_ROWS + warp * Q8S_R, nb = cols / 32;
     // each of the warp's rows: its segment's weights at the row's place in it
@@ -50,7 +50,6 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
         // held took up to ~160 registers (16 rows, 4 a warp: one block an SM, 12% occupancy). kbench, 16 rows: the
         // head 722 -> 495 us, qkvz 60 -> 48; at 5-8 rows it pays only with 4 rows a warp, and not at all with 1. Each
         // sum takes the same steps in the same order
-        constexpr int TC = 4;
 #pragma unroll 1
         for (int c = lane * 16; c < cols; c += 512) {
             const int b = c >> 5, half = (c >> 4) & 1;
@@ -153,10 +152,10 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
         }
 }
 
-template <int T, int Q8S_R, bool SPLIT, bool SEG>
-__global__ void __launch_bounds__(Q8S_THREADS) k_q8s(const Q8Segs g, int rows, int cols, const block_q8_1* __restrict__ y,
-                                                    const int8_t* __restrict__ tq, const float* __restrict__ td) {
-    q8s_block<T, Q8S_R, SPLIT, SEG>(g, rows, cols, y, tq, td, blockIdx.x);
+template <int T, int Q8S_R, bool SPLIT, bool SEG, int THREADS = Q8S_THREADS, int TC = 4>
+__global__ void __launch_bounds__(THREADS) k_q8s(const Q8Segs g, int rows, int cols, const block_q8_1* __restrict__ y,
+                                                 const int8_t* __restrict__ tq, const float* __restrict__ td) {
+    q8s_block<T, Q8S_R, SPLIT, SEG, THREADS, TC>(g, rows, cols, y, tq, td, blockIdx.x);
 }
 
 // The shared expert inside the routed experts' launches (no second stream): its gate|up as extra blocks of the router's

@@ -4,7 +4,14 @@
 
 ---
 
-## 1. ★ prefill 长 prompt 越界（QSA 两卡 split）—— 本机最大坑
+## 1. ★ prefill 长 prompt 越界（QSA 两卡 split）—— 本机最大坑（✅ 2026-12-15 已修复）
+
+> **修复状态（12-15）**：根因 = 地址越界 **加上竞态**（`cells` 单缓冲，peer copy 覆盖时对端上一层 attn 还在读）。
+> 修法 = 同一 `qsa_flag` 拆两拍同步（先等对端 attn(l-1) 用完 → 才 peer copy → 再等写完屏障），
+> 见 `patches/prefill-qsa-peer-sync.patch` 与 `SRC/engine/src/split/src/prefill.cu`。
+> 修后 250W 实测 `QSA_SPLIT=1`：prefill 16K/32K/64K/128K = 3919/3983/3994/3923 tok/s 全过、decode +5%（`BENCH.md` §8.1）。
+> ⚠ **150W（本机生产功耗墙）下 `QSA_SPLIT=1` 仍是净负**（更早撞功耗墙：prefill 8K 2022 vs 2701）⇒ 生产保持 0，见 §1.6。
+> 以下 §1.1~§1.5 保留为根因分析与实验记录。
 
 ### 1.1 代码位置
 
@@ -78,9 +85,13 @@ if (p.qsa_flag && C >= 32) {
 | `FNX_RING_F32=1` | 接受率 46→50%，decode 152→114 |
 | 换量化（UD-Q4_K_XL / UD-IQ4_NL） | 同样崩 ⇒ **与量化无关** |
 
-### 1.5 根治方案（未实施，供接手者）
+### 1.5 根治方案（✅ 12-15 已实施为"两拍 flag"变体；原推演保留如下）
 
-二选一（都只需改 1~2 行）：
+> **实施结果（12-15）**：没有采用下面的 A/B（缓冲扩容/偏移改法），而是用**同一 `qsa_flag` 拆两拍**达到同一目的——
+> 在 peer copy **之前**等待对端上一层 attn 用完 `cells`（A 拍：write/wait attn(l-1)），peer copy 之后再做一次
+> write/wait（B 拍：写完屏障）。不加新分配、无死锁（两拍都先写后等）。补丁与验证数据见 `patches/prefill-qsa-peer-sync.patch`、`BENCH.md` §8.1。
+
+原推演（二选一，都只需改 1~2 行）：
 
 ```cpp
 // A. 偏移改成 chunk 内偏移
@@ -94,6 +105,14 @@ p->qsa_pnbuf = palloc<int>(pf_c_ + MAXT);
 
 无论选哪个，都要在 peer copy **之前**插入对端 `ev_done[l & 1]` 的跨卡 event 等待，否则仍是竞态。
 改完的验收：QSA_SPLIT=1 下 32K / 128K 各连测 3 次不崩，且 decode 回到 151。
+（✅ 12-15 验收已过：16K/32K/64K/128K 全过，decode ~210@250W。）
+
+### 1.6 修复后的开关选择（12-15 实测，别再用"必须 0"的旧理由）
+
+| 功耗墙 | `QSA_SPLIT` 取值 | 依据 |
+|---|---|---|
+| **150W（本机生产，用户设定）** | **0** | =1 净负：prefill 2K 1073 vs 1990、8K 2022 vs 2701；decode 8K 161.8 vs 180.1（两卡 split 更早撞 SW Power Cap） |
+| 250W | **1** | =1 正收益：prefill 8K +8.7%、128K +11.9%、decode +5%（BENCH §8.1） |
 
 ---
 

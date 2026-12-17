@@ -344,6 +344,52 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
     }
 }
 
+
+// The same down with the row's nb unit results reduced by warp shuffles: the row's units are consecutive lanes
+// (u = threadIdx.x % nb, one warp holds 32/nb rows) and u==0 adds them in the same k order, starting at 0.f, as
+// the shared part loop above, so the bits are the same. Needs 32 % nb == 0; the launcher keeps k_moe_down for
+// other widths. For PRE (T > 8) the hq blocks are read from g_moe_hq directly: no shared copy, no second sync and
+// no dynamic part buffer, which measured 13.7% faster on the T=16 lookup windows (2x RTX 2080 Ti, 2026-12-16).
+template <GgmlType TA, bool PRE>
+__global__ void __launch_bounds__(DN_THREADS) k_moe_down_shfl(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
+                                                              const float* __restrict__ gu, float* __restrict__ out) {
+    const int ji = blockIdx.y;
+    if (ji >= *njobs) return;
+    __shared__ Job jb;
+    __shared__ block_q8_1 hq[MAXT][DN_MAXB];
+    if (threadIdx.x == 0) jb = jobs[ji];
+    __syncthreads();
+    const int ffs = w.ncols, nb = ffs / DN_U, n = jb.n;
+    if constexpr (!PRE) {
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        for (int q = warp; q < n * nb; q += DN_THREADS / 32) {
+            const int j = q / nb, b = q % nb;
+            const float* g = gu + (size_t) jb.y[j] * 2 * ffs;
+            const float xi = silu_(g[b * 32 + lane]) * g[ffs + b * 32 + lane];
+            const float amax = wmax(fabsf(xi)), sm = wsum(xi);
+            const float d = amax / 127.0f;
+            hq[j][b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+            if (lane == 0) hq[j][b].ds = make_half2(__float2half(d), __float2half(sm));
+        }
+        __syncthreads();
+    }
+    const int rpb = DN_THREADS / nb, r = threadIdx.x / nb, u = threadIdx.x % nb;
+    const int row = blockIdx.x * rpb + r;
+    const bool live = r < rpb && row < w.nrows;
+    const char* wr = live ? moe_expert(w, jb.w) + (size_t) row * w.row_a : nullptr;
+    const int lane = threadIdx.x & 31, base = lane - u;
+    for (int j = 0; j < n; ++j) {
+        const block_q8_1* y = PRE ? &g_moe_hq[jb.y[j]][0] : &hq[j][0];
+        const float v = live ? unit_dot<TA, DN_U>(wr, u, y) : 0.f;
+        float s = 0.f;
+        for (int k = 0; k < nb; ++k) {
+            const float wk = __shfl_sync(0xffffffffu, v, base + k);
+            if (u == 0) s += wk;
+        }
+        if (live && u == 0) out[(size_t) jb.out[j] * w.nrows + row] = s;
+    }
+}
+
 template <GgmlType type> constexpr int per_block_of() { return qtraits<type>::qi / vdr_of<type>(); }
 template <GgmlType type> constexpr bool unit_ok(int U) { return U % qtraits<type>::qk == 0; }
 
@@ -509,8 +555,21 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
     if (down) {
         if (!unit_ok<TA>(DN_U) || w.ncols / DN_U > DN_MAXB)
             throw std::runtime_error("moe_down: shape or type does not fit the units");
-        const int rpb = DN_THREADS / (w.ncols / DN_U), nh = njobs_max * (w.ncols / DN_U);   // njobs_max: the window's pairs
-        const dim3 grid((w.nrows + rpb - 1) / rpb, njobs_max);
+        const int nb = w.ncols / DN_U, nh = njobs_max * nb;   // njobs_max: the window's pairs
+        const dim3 grid((w.nrows + DN_THREADS / nb - 1) / (DN_THREADS / nb), njobs_max);
+        if (32 % nb == 0) {   // the shuffle path: bits match k_moe_down's part loop, no dynamic part buffer
+            // precompute h (k_moe_h) for every window of 2+ rows: with the shuffle kernel reading g_moe_hq directly,
+            // probe_down (2x RTX 2080 Ti, 2026-12-16) measured T=2 19.58 -> 18.63 us (-4.9%), T=3 27.07 -> 25.40
+            // (-6.2%), T=16 equal, all bitwise equal to the engine kernel; T=1 keeps the in-block path.
+            if (T >= 2) {
+                if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down: more pairs than g_moe_hq holds");
+                k_moe_h<<<(nh + 7) / 8, 256, 0, s>>>((const float*) in, w.ncols, njobs_max);
+                k_moe_down_shfl<TA, true><<<grid, DN_THREADS, 0, s>>>(w, jobs, njobs, (const float*) in, out);
+            } else {
+                k_moe_down_shfl<TA, false><<<grid, DN_THREADS, 0, s>>>(w, jobs, njobs, (const float*) in, out);
+            }
+            return;
+        }
         const size_t smem = sizeof(float) * T * DN_THREADS;
         if (T > 8) {
             if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down: more pairs than g_moe_hq holds");

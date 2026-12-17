@@ -156,6 +156,52 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ q, 
     scores[(size_t) t * max_pools + j] = (uint16_t) (__float_as_uint(s) >> 16);
 }
 
+
+// T > 4 (the lookup windows): the scalar scorer's arithmetic per (row, block), but each thread loads its pooled
+// block ONCE and scores every row of the window with it (the rows of one window share the same page table and
+// prefix). The per-score fmaf order is k_idx_score's (c, k, h), so the uint16 scores are bit-identical; the T rows'
+// queries live in shared memory (T * 4 * 128 floats, 32 KiB at T=16).
+__global__ void __launch_bounds__(256) k_idx_score_rows(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
+                                                        uint16_t* __restrict__ scores, int max_pools, const int* pos0p, int T) {
+    const int j0 = blockIdx.x * 256, p0 = *pos0p;
+    const int nv_max = (p0 + T) / QSA_POOL;
+    if (nv_max <= QSA_TOP || j0 >= nv_max) return;
+    extern __shared__ float qs[];
+    for (int k = threadIdx.x; k < T * QSA_HEADS * QSA_DIM; k += blockDim.x) qs[k] = q[k];
+    __syncthreads();
+    const int j = j0 + threadIdx.x;
+    if (j >= nv_max || j >= max_pools) return;
+    const uint4* kr = reinterpret_cast<const uint4*>(pooled + kvp_block(g, j));
+    uint4 uk[QSA_DIM / 8];
+#pragma unroll
+    for (int c = 0; c < QSA_DIM / 8; ++c) uk[c] = kr[c];
+    const float w = rsqrtf((float) QSA_DIM);
+#pragma unroll 1
+    for (int t = 0; t < T; ++t) {
+        const int nv = (p0 + t + 1) / QSA_POOL;
+        if (nv <= QSA_TOP || j >= nv) continue;
+        const float* qt = qs + t * QSA_HEADS * QSA_DIM;
+        float d[QSA_HEADS] = {};
+#pragma unroll
+        for (int c = 0; c < QSA_DIM / 8; ++c) {
+            const uint4 u = uk[c];
+            const __half2* h2 = reinterpret_cast<const __half2*>(&u);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 kv = __half22float2(h2[k]);
+                const int dim = c * 8 + 2 * k;
+#pragma unroll
+                for (int h = 0; h < QSA_HEADS; ++h)
+                    d[h] = fmaf(qt[h * QSA_DIM + dim], kv.x, fmaf(qt[h * QSA_DIM + dim + 1], kv.y, d[h]));
+            }
+        }
+        float s = 0.f;
+#pragma unroll
+        for (int h = 0; h < QSA_HEADS; ++h) s += fmaxf(d[h], 0.f) * w;
+        scores[(size_t) t * max_pools + j] = (uint16_t) (__float_as_uint(s) >> 16);
+    }
+}
+
 constexpr int QSC_ROWS = 32, QSC_KEYS = 48, QSC_PPC = 16, QSC_LD = 128 + 8, QSC_SLD = 16 + 4;
 // Decode Tensor-Core scorer (T <= 4, no LaneRows): all T <= 4 queries (<= 16 head rows) fit in a single 16x16 WMMA A-fragment.
 // Each CTA loads Q once and loops over QSC_DEC_PPC (8) pages of 48 pooled keys, cutting global pooled reads by T*x and

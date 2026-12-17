@@ -14,8 +14,9 @@ RemainAfterExit=yes
 Environment=REPO=/home/garcia/strata-build/hicaonmb-src
 Environment=ENGINE=/home/garcia/strata-build/build-hicaonmb-split2/src/split/strata-split-2
 Environment=BASE=/mnt/models/qwen4-tp2
-Environment=NATIVE=/mnt/models/qwen4-tp2/split-native-iq4nl-q8ple.gguf
+Environment=NATIVE=/mnt/models/qwen4-tp2/split-native-q4kxl-q8ple.gguf
 Environment=QUANT=iq4nl
+Environment=TAG=q4kxl-tp2-nvlink
 Environment=PORT=8096
 Environment=VISION=1
 Environment=VISION_EXE=/home/garcia/WorkBuddy/strata-test/Strata/build-vision-cuda/bin/strata-vision
@@ -24,15 +25,24 @@ Environment=VISION_GPU=0
 Environment=MAX_CONTEXT=1048576
 Environment=SPEC=2
 Environment=LOOKUP=15
-Environment=EXPERT_RAM_GIB=3.0
+Environment=EXPERT_RAM_GIB=0
 Environment=WARMUP=0
+Environment=FNX_PF_ROWS=4096
+Environment=BATCH=2
+Environment=STRATA_BATCH_MTP=1
+Environment=STRATA_BATCH_MTP_SERIAL=1
 # 2026-12-14：两卡 QSA split 在 chunk 满 8192 行时越界（prefill.cu:1779 peer copy），
 # 关掉走单卡 selection：prefill 32K=3574 / 128K=3507 可跑；代价 decode 151→140。
-Environment=FNX_PF_QSA_SPLIT=0
-Environment=FNX_ARENA_RESERVE_MIB=1536
+Environment=FNX_PF_QSA_SPLIT=1
+Environment=FNX_ARENA_RESERVE_MIB=2048
+Environment=CONV_CACHE_MIB=16384
+# 可选：经 tailscale serve 等反代暴露时填你的域名（DNS rebinding 白名单）；纯本地使用删掉这行
+#Environment=STRATA_ALLOWED_HOSTS=your-machine.tailnet-name.ts.net
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 
 WorkingDirectory=/home/garcia/strata-build/hicaonmb-src
+# 功耗墙由系统级 gpu-power-limit 服务管理（本机生产=150W，用户设定）。250W 时 QSA_SPLIT=1 才有正收益、
+# 且 prefill/decode 再涨 6~24%——数据与取舍见 BENCH.md §8.2/§8.3；改功耗请改 /etc/default/gpu-power-limit。
 ExecStart=/usr/bin/bash strata_qwen4-tp2-nvlink-example.sh start
 ExecStop=/usr/bin/bash strata_qwen4-tp2-nvlink-example.sh stop
 TimeoutStartSec=900

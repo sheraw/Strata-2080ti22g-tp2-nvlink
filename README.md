@@ -1,6 +1,9 @@
 # Strata TP2 部署运行手册（2 × RTX 2080 Ti 22 GB）
 
-> **版本**：2026-12-14 · 首次在消费级双卡上跑通真张量并行（TP2）+ NVLink P2P，且**不整机锁死**
+> **版本**：2026-12-17 · 首次在消费级双卡上跑通真张量并行（TP2）+ NVLink P2P，且**不整机锁死**
+> **12-15/12-16 更新**：① 修掉 prefill QSA 两卡 peer copy 竞态（`QSA_SPLIT=1` 长 prompt 全过，250W 下 128K prefill +11.9%、decode +5%）；
+> ② 引擎补发上游格式 `PP` 行（monitor 的 PREFILL 大字恢复）；③ 5 个 split 内核位一致优化（q8rb / qsarows / QSA multirow / down-shuffle / s1）；
+> ④ 会话缓存 4→16 GiB、arena 预留 2048 MiB。数据见 `BENCH.md` §8，改动见 `FORK.md` 与 `patches/`。
 > **适用**：两张魔改 22 GB 2080 Ti（sm_75）、NVLink 桥、双路 X79/X99 工作站
 > **一句话结果**：Qwen4-35B-A3B（MoE 256 专家）**decode 120~152 tok/s、prefill 3236~3574 tok/s、1M 上下文**，
 > `strata start` 一键起，开机自启。
@@ -45,6 +48,10 @@
 | 上下文 | **1,048,576**（1M），KV positions 1,087,680 | int8 KV |
 | 稳定性 | soak 20/20 请求 0 失败；连续 4 小时无锁死 | — |
 | 显存 | GPU0 19585 / GPU1 20709 MiB（卡 22528） | GPU1 留 ~1.3~1.8 GiB 给桌面/EDA |
+
+> **12-15/12-16 更新后的数字**（详见 `BENCH.md` §8）：12-15 修掉 QSA peer copy 竞态后，250W + `QSA_SPLIT=1` ⇒
+> prefill 16K~128K 全过（3919~3994 tok/s）、decode ~210 tok/s；本机生产为 150W（用户设定）+ `QSA_SPLIT=0` ⇒
+> decode 165~180、prefill 8K 2701 tok/s。功耗墙与 QSA 开关的组合影响见 `BENCH.md` §8，别只看单一数字。
 
 **模型组成**（关键：这不是一个文件）
 
@@ -169,14 +176,18 @@ NATIVE=/mnt/models/qwen4-tp2/split-native-iq4nl-q8ple.gguf
 BASE=/mnt/models/qwen4-tp2
 PORT=8096  MAX_CONTEXT=1048576  SPEC=2  LOOKUP=15
 EXPERT_RAM_GIB=3.0  WARMUP=0
-FNX_PF_QSA_SPLIT=0  FNX_ARENA_RESERVE_MIB=1536
+FNX_PF_QSA_SPLIT=0  FNX_ARENA_RESERVE_MIB=2048  CONV_CACHE_MIB=16384
 bash $REPO/strata_qwen4-tp2-nvlink-example.sh start
 ```
 
+> 当前本机生产（12-16 起）跑的是 **Q4_K_XL** 变体：`SRC/strata-qwen4-q4kxl-tp2-nvlink.json`
+> （`QSA_SPLIT=1` + `EXPERT_RAM_GIB=0` + `--batch 2` + conv-cache 16 GiB）。IQ4_NL 是 §2 全部基线数字的口径，两者切换只改 NATIVE/TAG。
+
 | env | 值 | 为什么（改之前先看这列） |
 |---|---|---|
-| `FNX_PF_QSA_SPLIT` | **0** | ⚠ **必须 0**。=1（默认）时 prefill >12K 会 CUDA 越界（见 §7.1）。代价 decode 152→140。 |
-| `FNX_ARENA_RESERVE_MIB` | **1536** | arena 之后给外部留的显存（默认 512）。1536 ⇒ GPU1 余 1.3~1.8 GiB 给桌面/立创EDA；KV 仍够 1M。 |
+| `FNX_PF_QSA_SPLIT` | **0**（150W 下） | 12-14 时 =1 会 prefill >12K 越界（§7.1）；**12-15 竞态已修**（`patches/prefill-qsa-peer-sync.patch`），=1 不再越界。但 **150W 下 =1 净负**（两卡 split 短时功耗高、更早撞墙：prefill 8K 2022 vs 2701），生产保持 0；**250W 下 =1 反而赚**（128K prefill +11.9%、decode +5%，BENCH §8）。 |
+| `FNX_ARENA_RESERVE_MIB` | **2048** | arena 之后给外部留的显存（默认 512）。12-15 从 1536 上调：GPU1 接着桌面+立创EDA，1536 时桌面起来后只剩 195 MiB；2048 ⇒ 余 1.3~1.8 GiB，KV 仍够 1M。 |
+| `CONV_CACHE_MIB` | **16384** | 会话 KV 缓存（`--conversation-cache-mib`，默认 4096）。12-16 从 4 GiB 上调：多个 20 万 token 会话来回切换时旧的被 evict、切回全量重读 88 s；16 GiB 后切回 0.2~0.4 s 命中。 |
 | `EXPERT_RAM_GIB` | 3.0 | 1891/10240 专家放 RAM。**调到 6.0 会让 decode 掉到 98**（-35%），别动。 |
 | `FNX_PF_PASS` | 4（默认） | 每 pass 4 chunk。**改 2 会更容易崩**（实测 12K 就死）。 |
 | `FNX_PF_HCSPLIT_F16` | 1 | hyper-connection 行用 f16 传输，省一半带宽。 |
@@ -201,15 +212,21 @@ ready: http://127.0.0.1:8096/v1  (... context 1048576 tokens, images on)
 
 ## 7. 已知 bug 与 workaround
 
-### 7.1 ★ prefill >12K 越界（本机最大坑，已绕过）
+### 7.1 ★ prefill >12K 越界（✅ 2026-12-15 已根治；150W 下仍建议 QSA_SPLIT=0）
+
+> **状态更新（12-15）**：根因不只是地址越界，还有**竞态**——`cells` 单缓冲被对端 peer copy 覆盖时，
+> 对端上一层 attention 还在读它。修复 = 同一 `qsa_flag` 拆两拍（先等对端 attn(l-1) 用完，再 peer copy，
+> 再等写完屏障），见 `patches/prefill-qsa-peer-sync.patch` 与 `notes/KNOWN-ISSUES.md` §1。
+> 修后 250W 实测：prefill 16K/32K/64K/128K = 3919/3983/3994/3923 tok/s 全过，decode ~210（+5%）。
+> **但 150W（本机生产功耗墙）下 `QSA_SPLIT=1` 是净负**（两卡 split 更早撞功耗墙）⇒ 生产仍设 0，本节其余内容作为历史与 150W 依据保留。
 
 | 症状 | 报错会在 `stage copy` / `attn wait` / `prefill sync` / `lane rows` 之间**随机漂移** |
 |---|---|
 | 触发 | 单个 prompt 的第二块满 8192 行（约 >12K token） |
 | 严重度 | 多数是**可恢复**的 CUDA 错误（引擎自杀重启）；`PF_ROWS=4096+pass2` 会**整机锁死**（Xid 13） |
 | 根因 | `prefill.cu:1770-1789` 两卡 QSA split 的 peer copy：`my_r0 = mid = (C/2/MAXT)*MAXT`，`C=8192` 时 `my_r0+my_C = 8192` 正好踩到 `p.cells` 的边界；`C=3448`（11.6K 第二块）时 `1728+1728=3456` 不越界 ⇒ 与"第二块满 8192 就崩"完全吻合 |
-| **workaround（在用）** | `FNX_PF_QSA_SPLIT=0` ⇒ prefill **128K 通过**（3507 tok/s）。代价 decode 152→140 |
-| 根治（未做） | peer copy 偏移从 `my_r0` 改 chunk 内 `off`，或 `qsa_pbuf/pnbuf` 扩到 `pf_c_+MAXT` 行 |
+| **workaround（150W 生产在用）** | `FNX_PF_QSA_SPLIT=0` ⇒ prefill **128K 通过**（3507 tok/s）。代价 decode 152→140 |
+| 根治（✅ 12-15 已做） | 两拍 `qsa_flag` 同步（等对端 attn 用完 cells → peer copy → 等写完屏障），`patches/prefill-qsa-peer-sync.patch` |
 
 **竞态证据**：`FNX_PF_STEP_SYNC=1`（每步同步）下，32K 连测 3 次全成功（2687 tok/s）⇒ 是异步竞态，不是纯地址算错。
 
@@ -362,20 +379,32 @@ cp ~/vLLM/vllm-panel.py.bak-portfollow-<时间戳> ~/vLLM/vllm-panel.py
 ## 14. 目录说明（本包）
 
 ```
-strata-tp2-20261214/
-├── README.md                     ← 本文件
-├── BENCH.md                      ← 性能原始数据（含每档对比）
-├── SRC/                          ← fork 源码（不含 .git/docs）
+strata-tp2/
+├── README.md                     ← 本文件（部署运行手册）
+├── FORK.md                       ← 本 fork 是什么、相对上游改了什么
+├── ACKNOWLEDGMENTS.md            ← ★ 鸣谢：用到的开源项目与作者
+├── BENCH.md                      ← 性能原始数据（含每档对比；§8 = 12-15/16 更新）
+├── SRC/                          ← fork 源码快照（含 12-15/12-16 全部修改；不含 .git/docs/日志）
 ├── scripts/
-│   ├── strata_qwen4-tp2-nvlink-example.sh   ← 启动/停止脚本（env 入口）
+│   ├── strata_qwen4-tp2-nvlink-example.sh   ← 启动/停止脚本（env 入口；12-15 版：env 写进 json + /health 探测）
 │   ├── qwen4_split_native.py                ← ★ 已修 F32 的转换脚本
 │   └── qwen4_mtp_lr288.py                   ← MTP 转换
 ├── deploy/
 │   ├── strata-tp2.service                   ← systemd user unit
 │   └── strata-qwen4-tp2-iq4nl.json          ← ctl 服务型档位
-├── patches/
+├── patches/                      ← 相对干净 fork 检出的全部增量（patch -p1 可回放）
+│   ├── prefill-qsa-peer-sync.patch          ← ★ 12-15 QSA peer copy 竞态修复
+│   ├── prefill-pp-line.patch                ← ★ 12-16 补发上游 PP 行（monitor PREFILL 大字）
+│   ├── split-kernel-opt-20261216.patch      ← ★ 12-16 五个内核位一致优化
 │   ├── strata-ctl-tp2service.patch          ← ctl 加"服务型档位"
 │   ├── vllm-panel-multi-engine.patch        ← 面板多引擎/端口跟随/sfnx 字段
 │   └── panel-html-changes.txt               ← 面板前端改动位置与代码
-└── notes/KNOWN-ISSUES.md         ← bug 源码级细节（行号、实验记录）
+└── notes/KNOWN-ISSUES.md         ← bug 源码级细节（行号、实验记录；§1 已标修复状态）
 ```
+
+---
+
+## 15. 鸣谢
+
+本仓库站在 Strata（Niko1221）、sFNX（John Fink）、hicaonmb 的 TP2 fork、llama.cpp/ggml 等一整个开源链条上，
+完整名单与许可证合规说明见 **`ACKNOWLEDGMENTS.md`**。

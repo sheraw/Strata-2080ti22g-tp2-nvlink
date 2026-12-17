@@ -1374,7 +1374,11 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
     }
 #if !FNX_HIP
     static const int dec_qsa = (int) env_int("FNX_DEC_QSA", 3);   // bit 0: tc_dec scorer, bit 1: multi-blk select
-    if (T <= 4 && (dec_qsa & 1)) {
+    if (T > 4) {
+        // lookup windows: the rows share the pooled blocks; one load per block, scores bit-identical to k_idx_score
+        const size_t qs_bytes = (size_t) T * QSA_HEADS * QSA_DIM * sizeof(float);
+        k_idx_score_rows<<<(max_pools + 255) / 256, 256, qs_bytes, s>>>(q, pl, g, scores, max_pools, pos0, T);
+    } else if (T <= 4 && (dec_qsa & 1)) {
         const int np = (max_pools + QSC_KEYS - 1) / QSC_KEYS;
         k_idx_score_tc_dec<<<(np + QSC_DEC_PPC - 1) / QSC_DEC_PPC, 128, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
     } else {
@@ -2308,10 +2312,10 @@ void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st) {
 namespace fnx {
 #if FNX_KPART == 6
 namespace {
-template <int R, bool SPLIT, bool SEG>
+template <int R, bool SPLIT, bool SEG, int THREADS = Q8S_THREADS, int TC = 4>
 void q8s_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, const int8_t* tq, const float* td, int T, cudaStream_t s) {
-    const dim3 grid((rows + Q8S_THREADS / 32 * R - 1) / (Q8S_THREADS / 32 * R));
-#define FNX_Q8S(t) k_q8s<t, R, SPLIT, SEG><<<grid, Q8S_THREADS, 0, s>>>(g, rows, cols, y, tq, td)
+    const dim3 grid((rows + THREADS / 32 * R - 1) / (THREADS / 32 * R));
+#define FNX_Q8S(t) k_q8s<t, R, SPLIT, SEG, THREADS, TC><<<grid, THREADS, 0, s>>>(g, rows, cols, y, tq, td)
     switch (T) {
         case 1: FNX_Q8S(1); break;
         case 2: FNX_Q8S(2); break;
@@ -2333,13 +2337,13 @@ void q8s_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, const 
     }
 #undef FNX_Q8S
 }
-template <int R, bool SEG>
+template <int R, bool SEG, int THREADS = Q8S_THREADS, int TC = 4>
 void q8s_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, int T, cudaStream_t s) {
     int8_t* tq;
     float* td;
     twin_of(y, cols, tq, td);
-    if (tq) q8s_launch<R, true, SEG>(g, rows, cols, y, tq, td, T, s);
-    else q8s_launch<R, false, SEG>(g, rows, cols, y, nullptr, nullptr, T, s);
+    if (tq) q8s_launch<R, true, SEG, THREADS, TC>(g, rows, cols, y, tq, td, T, s);
+    else q8s_launch<R, false, SEG, THREADS, TC>(g, rows, cols, y, nullptr, nullptr, T, s);
 }
 template <bool SEG>
 void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st) {
@@ -2350,6 +2354,10 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
     // segmented variant only for its one use, q/k/v (8192 rows and more): fewer kernels to compile
     if constexpr (SEG) {
         if (rows < 8192) throw std::runtime_error("q8s_gemv_segs: compiled for 8192 rows or more (q, k and v)");
+#if FNX_Q4LITE
+        if (T > 8) q8s_launch<4, SEG, 128, 4>(g, rows, cols, yq, T, s);   // probe-q8s: rows >= 8192, T > 8 (same bits)
+        else
+#endif
         q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
     } else {
 #if FNX_27B
@@ -2359,6 +2367,18 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
         else if (T <= 4) q8s_launch<1, SEG>(g, rows, cols, yq, T, s);
         else if (rows >= 8192) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
 #else
+#if FNX_Q4LITE
+        // kernel-iter probe, 2026-12-16 (probe-q8s): the T>8 lookup windows are not at the bandwidth floor; a block of
+        // 128 threads with 4 rows a warp (>= 8192 rows), 128 with 2 rows (4096..8191) and 256 with 2 rows, TC=8
+        // (below 4096) measured bitwise equal and faster (head 1207 -> 749 us, qkv 82 -> 68 us, share 15.4 -> 11.8 us).
+        if (T > 8) {
+            if (rows >= 8192) q8s_launch<4, SEG, 128, 4>(g, rows, cols, yq, T, s);
+            else if (rows >= 4096) q8s_launch<2, SEG, 128, 4>(g, rows, cols, yq, T, s);
+            else q8s_launch<2, SEG, 256, 8>(g, rows, cols, yq, T, s);
+            ck_launch("q8s_gemv");
+            return;
+        }
+#endif
         if (rows >= 8192) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
 #endif
         else if (rows >= 4096) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);

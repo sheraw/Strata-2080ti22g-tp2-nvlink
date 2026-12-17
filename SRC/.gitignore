@@ -133,3 +133,7 @@ node_modules/
 /diagnostics/
 /dflash2
 /vision/
+
+# 2026-12-17: TP2 档位 json 属于部署资产，允许入库（日志/运行时文件仍忽略）
+!/strata-qwen4-iq4nl-tp2-nvlink.json
+!/strata-qwen4-q4kxl-tp2-nvlink.json

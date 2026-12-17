@@ -1,0 +1,28 @@
+--- a/engine/src/split/src/prefill.cu
++++ b/engine/src/split/src/prefill.cu
+@@ -1426,6 +1426,12 @@
+     };
+     std::vector<PfChunk> ch = chunks_of(0, 0);
+     embed(0, ch);
++    // ★★★ 2026-12-16：fork 的 split 引擎原先不发 `PP` 行 ⇒ serve/server.py 解析的
++    //   engine.prefill_tok_s_mean 恒 None ⇒ monitor 顶部 PREFILL 大字永远「—」（表格走日志结算，有值）。
++    //   这里按上游 llama.cpp 的 `PP <done> <total> <ms> <rate>` 格式补发：done/total 用含历史前缀的
++    //   绝对位置（与 client 的 reading 进度一致），rate = 新读 token / 耗时（不含复用前缀）。
++    //   server.py 只读第 2/3 列做进度、第 5 列做大字速率，格式对上即可。
++    const auto pp_t0 = std::chrono::steady_clock::now();
+     for (size_t i = 0, k = 0; i < nt; ++k) {
+         size_t cov = 0;
+         for (const PfChunk& c : ch) cov += c.tokens.size();
+@@ -1437,6 +1443,12 @@
+             if (on_prefill_chunk) on_prefill_chunk((int) e);
+         }
+         i += cov;
++        const double pp_ms = std::chrono::duration<double, std::milli>(
++            std::chrono::steady_clock::now() - pp_t0).count();
++        const int pp_done = (int) (h0 + i), pp_total = (int) (h0 + nt);
++        const double pp_rate = pp_ms > 0 ? (double) i * 1000.0 / pp_ms : 0.0;
++        std::fprintf(stdout, "PP %d %d %.1f %.1f\n", pp_done, pp_total, pp_ms, pp_rate);
++        std::fflush(stdout);
+         ch = std::move(next);
+     }
+ }

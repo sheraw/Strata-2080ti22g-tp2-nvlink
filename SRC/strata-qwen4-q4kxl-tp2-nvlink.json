@@ -1,0 +1,48 @@
+{
+  "exe": "/home/garcia/strata-build/build-hicaonmb-split2/src/split/strata-split-2",
+  "args": [
+    "--native",
+    "/mnt/models/qwen4-tp2/split-native-q4kxl-q8ple.gguf",
+    "--mtp",
+    "/mnt/models/qwen4-tp2/mtp-bf16/rt-lr288-v2",
+    "--max-context",
+    "1048576",
+    "--spec",
+    "2",
+    "--lookup",
+    "15",
+    "--conversation-cache-mib",
+    "16384",
+    "--batch",
+    "2",
+    "--vision"
+  ],
+  "env": {
+    "FNX_SKIP_BAR1_CHECK": "1",
+    "FNX_EXPERT_RAM_GIB": "0",
+    "FNX_PF_PASS": "4",
+    "FNX_PF_HCSPLIT_F16": "1",
+    "FNX_PFX_ATTN_I8": "1",
+    "FNX_MTP_EXPERTS": "q4_0",
+    "FNX_EXPERT_PROFILE": "/mnt/models/qwen4-tp2/expert-profile-q4lite-uniform-raw.bin",
+    "FNX_PF_QSA_SPLIT": "1",
+    "FNX_ARENA_RESERVE_MIB": "2048"
+  },
+  "cwd": "/home/garcia/strata-build/hicaonmb-src",
+  "tokenizer": "/mnt/models/qwen4-tp2/tokenizer",
+  "model_name": "qwen4-35b-a3b-iq4nl-tp2-nvlink",
+  "log": "/home/garcia/strata-build/hicaonmb-src/strata-qwen4-q4kxl-tp2-nvlink.log",
+  "port": 8096,
+  "gpu": [
+    0,
+    1
+  ],
+  "gpus_asked": true,
+  "drafting": "mtp",
+  "vision": {
+    "exe": "/home/garcia/WorkBuddy/strata-test/Strata/build-vision-cuda/bin/strata-vision",
+    "mmproj": "/mnt/models/qwen4-tp2/Qwen4-35B-A3B-mmproj-F16.gguf",
+    "model": "/mnt/models/qwen4-tp2/split-native-q4kxl-q8ple.gguf",
+    "gpu": false
+  }
+}

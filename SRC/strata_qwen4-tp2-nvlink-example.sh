@@ -91,7 +91,7 @@ check() {
 
 write_config() {
     "$PY" - "$CONFIG" "$ENGINE" "$REPO" "$NATIVE" "$MTP_DIR" "$TOKENIZER" "$MODEL_NAME" "$LOG" "$PORT" "$GPUS" "$MAX_CONTEXT" "$SPEC" "$LOOKUP" "$CONV_CACHE_MIB" "$BATCH" "$EXPERT_PROFILE" "$EXPERT_RAM_GIB" "$PF_PASS" "$PF_HCSPLIT_F16" "$PFX_ATTN_I8" "$SKIP_BAR1_CHECK" "$MTP_EXPERTS" "$VISION" "$VISION_EXE" "$VISION_MMPROJ" "$TRUNK_GGUF" "$VISION_GPU" "$VISION_MAX_TOKENS" <<'PYEOF'
-import json, sys
+import json, os, sys
 (out, engine, repo, native, mtp_dir, tok, model_name, log, port, gpus, ctx, spec, lookup, conv_mib, batch,
  profile, ram_gib, pf_pass, hcs_f16, attn_i8, skip_bar1, mtp_exp, vision_on, v_exe, v_mmproj, v_model, v_gpu, v_max) = sys.argv[1:]
 
@@ -115,6 +115,11 @@ env = {
     "FNX_PFX_ATTN_I8": attn_i8,
     "FNX_MTP_EXPERTS": mtp_exp,
     "FNX_EXPERT_PROFILE": profile,
+    # 2026-12-15: keep these in the json too, so a manual start (not through the unit's Environment)
+    # still gets the QSA-split fix and the display-card VRAM reserve (13:39 manual start lost both ->
+    # reserve fell back to 512 and QSA split to 1 -> gdn_prompt illegal memory access at 14:04).
+    "FNX_PF_QSA_SPLIT": os.environ.get("FNX_PF_QSA_SPLIT", "0"),
+    "FNX_ARENA_RESERVE_MIB": os.environ.get("FNX_ARENA_RESERVE_MIB", "2048"),
 }
 
 cfg = {
@@ -166,7 +171,7 @@ start)
     echo "strata_qwen4-tp2-nvlink: log $LOG"
     for i in $(seq 1 120); do
         if ! running; then echo; die "server stopped; last lines of $LOG:"; tail -30 "$LOG" >&2; fi
-        if curl -fsS -m 5 "http://127.0.0.1:$PORT/v1/status" >/dev/null 2>&1; then
+        if curl -fsS -m 5 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
             echo "strata_qwen4-tp2-nvlink: ready at http://127.0.0.1:$PORT/v1  (pid $(cat "$PIDFILE"))"
             if [ "${WARMUP:-1}" != 0 ]; then
                 "$PY" - "$PORT" "$MODEL_NAME" <<'PYWARM' >/dev/null 2>&1 || true
@@ -216,7 +221,7 @@ stop)
     rm -f "$PIDFILE"
     ;;
 status)
-    curl -fsS -m 10 "http://127.0.0.1:$PORT/v1/status" 2>/dev/null || echo "strata_qwen4-tp2-nvlink: nothing answers on 127.0.0.1:$PORT"
+    curl -fsS -m 10 "http://127.0.0.1:$PORT/health" 2>/dev/null || echo "strata_qwen4-tp2-nvlink: nothing answers on 127.0.0.1:$PORT"
     ;;
 log)
     tail -f "$LOG"
