@@ -123,6 +123,8 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     focused_recovery_prompt,
     listen_problem,
     reasoning_repeat_coverage,
+    normalized_repeat_coverage,
+    LOOP_NORM_COVERAGE,
     rttime_limit_note,
     write_temporary,
 )
@@ -6793,6 +6795,25 @@ class Service:
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
                                     repeat_coverage = reasoning_repeat_coverage(reasoning_text)
+                                    # #728 follow-up (2026-12-20): a re-computation loop keeps the structure but
+                                    # changes the numbers, so the literal 12-gram view is blind to it: also look at
+                                    # the same passages with digit runs normalized.  STRATA_LOOP_DEBUG prints every
+                                    # check's (lit, norm) so a near-miss can be seen in the log.
+                                    loop_debug = bool(os.environ.get("STRATA_LOOP_DEBUG"))
+                                    norm_coverage = normalized_repeat_coverage(reasoning_text) \
+                                        if (repeat_coverage < LOOP_COVERAGE or loop_debug) else 0.0
+                                    if loop_debug:
+                                        print(f"[strata] loop check {n} tok: lit={repeat_coverage:.3f} "
+                                              f"norm={norm_coverage:.3f}", flush=True)
+                                    if repeat_coverage < LOOP_COVERAGE:
+                                        if norm_coverage >= LOOP_NORM_COVERAGE:
+                                            repeat_coverage = norm_coverage
+                                        else:
+                                            # the 12-gram view is blind to a number-only difference too: when its
+                                            # coverage is already half-way and the normalized view is not zero,
+                                            # treat it as a loop
+                                            if repeat_coverage >= LOOP_COVERAGE * 0.5 and norm_coverage >= 0.10:
+                                                repeat_coverage = max(repeat_coverage, norm_coverage)
                                     if repeat_coverage >= LOOP_COVERAGE:
                                         if self.reasoning_loop_recovery == "stop":
                                             looped = True        # #728: end the reply here, as for a repeated token

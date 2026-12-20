@@ -147,7 +147,8 @@ HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 LOW_EFFORT = EFFORT_TEXT["low"]
 
 
-LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reasoning (at a clean parser boundary)
+LOOP_CHECK_EVERY = 256           # output tokens between two looks at the reasoning (at a clean parser boundary)
+                                 # (2026-12-20: 512 was too coarse - a loop can start and die inside one window)
 
 
 LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-word passages seen three times
@@ -160,6 +161,40 @@ LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checke
 
 
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
+
+# #728 follow-up (2026-12-20): a "re-computation" loop re-derives the same structure with fresh numbers
+# (e.g. recounting blocks: "Segment 3: 2 blocks / 9 x 200 = 1800 ..."), so 12-word passages never repeat.
+# A number-normalized view (every digit run -> "#") of the same 8-word passages catches it; only this
+# view is checked, the literal one above stays as it was, and the thresholds are looser so that ordinary
+# re-verification with a few changed numbers is not cut.
+LOOP_NORM_WIDTH = 8              # an 8-word window (digit-normalized): serial counting, where every window
+LOOP_NORM_COVERAGE = 0.20        # holds a digit run, is not counted - see the loop below
+                                 # (2026-12-20: 0.25 never fired on the real recount loops; 0.20 does on the
+                                 #  F5 trajectory while serial counting stays at 0.0)
+LOOP_NORM_HISTORY_WORDS = 6000
+
+
+def normalized_repeat_coverage(text):
+    """Share of the last 1,000 words of `text` inside 8-word passages seen 3 times once digit runs are
+    replaced by '#'.  A loop that keeps writing the same structure with different numbers reads high;
+    fresh prose (or one with just a couple of repeated sentences) stays low."""
+    words = re.findall(r"\w+|[^\w\s]", text.lower())[-LOOP_NORM_HISTORY_WORDS:]
+    width, window = LOOP_NORM_WIDTH, 2000
+    if len(words) < window:
+        return 0.0
+    # a digit run is "####...": every serial step ("step 41", "step 42", ...) owns a distinct run, so a
+    # window that spans one is never counted - only windows of pure prose (no run, or one shared run such
+    # as "block # of segment #") can repeat.  Normalize the runs, then still mark the windows holding one.
+    digits = [re.fullmatch(r"\d+", w) is not None for w in words]
+    norm = re.sub(r"\d+", "#", " ".join(words)).split(" ")
+    grams = [tuple(norm[i:i + width]) for i in range(len(norm) - width + 1)]
+    counts = collections.Counter(grams)
+    start = max(0, len(norm) - window)
+    covered = set()
+    for i in range(start, len(grams)):
+        if counts[grams[i]] >= 3 and not any(digits[i:i + width]):
+            covered.update(range(i, i + width))
+    return len(covered) / (len(norm) - start)
 
 
 def reasoning_repeat_coverage(text):
@@ -204,6 +239,16 @@ def focused_recovery_prompt(tok, ids, generated):
     for i in range(len(head) - len(old) + 1):
         if head[i:i + len(old)] == old:
             return ids[:i] + new + ids[i + len(old):] + list(generated)
+    # 2026-12-20 (this fork): chat_template.jinja writes the short line "Reasoning effort is set to <level>.",
+    # not the long xhigh sentence above, so the token splice never matched here and #728's recovery was dead
+    # code in production (measured: literal coverage 0.40+ at the check point, zero recoveries, zero log lines).
+    # Fall back to swapping whatever effort sentence the template wrote for the low one.  head is only the first
+    # system message (the effort line plus rendered tools), never user text, so re-encoding it is safe.
+    head_text = tok.decode(head)
+    m = re.search(r"Reasoning effort is set to [a-z]+\.", head_text)
+    if m:
+        swapped = head_text[:m.start()] + LOW_EFFORT + head_text[m.end():]
+        return tok.encode(swapped, parse_special=True) + ids[len(head):] + list(generated)
     return None
 
 
