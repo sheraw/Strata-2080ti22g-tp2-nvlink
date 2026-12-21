@@ -122,6 +122,20 @@ env = {
     "FNX_ARENA_RESERVE_MIB": os.environ.get("FNX_ARENA_RESERVE_MIB", "2048"),
 }
 
+# 2026-12-20: 路由延时测量开关透传（opt-in；未设置时与生产完全一致）。
+# 注意 FNX_EAGER 在引擎侧是「非空即生效」（getenv() != nullptr），所以这里显式过滤空串和 0。
+for _k in ("FNX_OP_TIME", "FNX_EAGER", "FNX_PF_TIMING", "FNX_PF_BREAKDOWN", "FNX_OP_TIME_W"):
+    _v = os.environ.get(_k)
+    if _v not in (None, "", "0"):
+        env[_k] = _v
+
+# Turing fused prefill switches (2026-12-21): forward only when set in the unit env
+for _k in ("STRATA_PF_FUSED", "STRATA_PF_FUSED_SM75", "STRATA_PF_FUSED_Q6K", "STRATA_PF_FUSED_SM75_KQ", "STRATA_PF_FUSED_KQ",
+           "STRATA_PF_FUSED_Q6K", "STRATA_SM75_PERF", "STRATA_PF_FUSED_SM75_IQ"):
+    _v = os.environ.get(_k)
+    if _v not in (None, ""):
+        env[_k] = _v
+
 cfg = {
     "exe": engine,
     "args": args,

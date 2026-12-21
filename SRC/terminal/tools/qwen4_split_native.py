@@ -99,8 +99,9 @@ def main() -> int:
     ap.add_argument("--ple-gguf", default=None, help="optional GGUF holding per_layer_token_embd.weight (e.g. Q8_0 PLE)")
     ap.add_argument("--out", required=True, help="output split-native single-file GGUF")
     ap.add_argument("--lr", type=int, default=LR_TARGET, help="padded HC low_rank (default 288)")
-    ap.add_argument("--down-type", choices=("q4_0", "keep"), default="q4_0",
-                    help="requantize blk.*.ffn_down_exps.weight to Q4_0 (default) or keep source")
+    ap.add_argument("--down-type", choices=("q4_0", "q8_0", "keep"), default="q4_0",
+                    help="requantize blk.*.ffn_down_exps.weight to Q4_0 (default), Q8_0 (2026-12-21: the "
+                         "Q6_K/Q8_0 pair STRATA_PF_FUSED_Q6K takes on Turing), or keep source")
     ap.add_argument("--upcast", choices=("none", "q8_0"), default="none",
                     help="losslessly upcast expert gate/up to Q8_0 (2026-12-17): the TP2 engine's expert "
                          "whitelist (model.cpp check_supported) has no Q6_K, but Q8_0 is on it and a Q6_K/Q5_K "
@@ -159,13 +160,15 @@ def main() -> int:
             w.add_tensor(name, quant_2d(mat, Q.Q8_0), raw_dtype=Q.Q8_0)
             return
 
-        if a.down_type == "q4_0" and name.endswith("ffn_down_exps.weight") and ttype != Q.Q4_0:
-            ne0, ne1, ne2 = int(shape[0]), int(shape[1]), int(shape[2])
-            flat = gguf.quants.dequantize(np.asarray(data).reshape(-1), ttype).astype(np.float32)
-            q4 = gguf.quants.quantize(np.ascontiguousarray(flat.reshape(ne2 * ne1, ne0)), Q.Q4_0)
-            row_b = (ne0 // 32) * 18
-            w.add_tensor(name, np.asarray(q4).reshape(ne2, ne1, row_b), raw_dtype=Q.Q4_0)
-            return
+        if a.down_type in ("q4_0", "q8_0") and name.endswith("ffn_down_exps.weight"):
+            want = Q.Q4_0 if a.down_type == "q4_0" else Q.Q8_0
+            if ttype != want:
+                ne0, ne1, ne2 = int(shape[0]), int(shape[1]), int(shape[2])
+                flat = gguf.quants.dequantize(np.asarray(data).reshape(-1), ttype).astype(np.float32)
+                qq = gguf.quants.quantize(np.ascontiguousarray(flat.reshape(ne2 * ne1, ne0)), want)
+                row_b = (ne0 // 32) * (18 if want == Q.Q4_0 else 34)
+                w.add_tensor(name, np.asarray(qq).reshape(ne2, ne1, row_b), raw_dtype=want)
+                return
 
         want_q8 = (name in Q8_EXACT or name.endswith(Q8_SUFFIXES)) and ttype != Q.Q8_0
         if want_q8:
