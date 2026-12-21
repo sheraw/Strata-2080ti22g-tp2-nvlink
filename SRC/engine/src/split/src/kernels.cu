@@ -200,6 +200,7 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_mmvq(const char* __restrict__ 
 #include "moe.cuh"
 #include "moe_q4k.cuh"
 #include "moe_q6k.cuh"
+#include "moe_q4_0.cuh"
 
 // ---------------------------------------------------------------- f32 matrix x vectors (router, alpha / beta, gates)
 // y[t][row] = W[row] . x[t]: a warp per row (WPR = 1) or a block per row (WPR = 4 warps, the columns split), n = N
@@ -2203,7 +2204,12 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
             else gu_q6k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
             break;  // 2026-12-17 Q6 特化：gate|up 走专用 kernel（moe_q6k.cuh），down 仍走通用路径
         case T_Q5_1: moe_launch<T_Q5_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_Q4_0: moe_launch<T_Q4_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+        case T_Q4_0: {   // 2026-12-21 Q4_0 down 特化（moe_q4_0.cuh）; STRATA_Q40_DOWN=0 falls back to the generic path (A/B)
+            static const bool q40_off = [] { const char* v = std::getenv("STRATA_Q40_DOWN"); return v != nullptr && v[0] == '0'; }();
+            if (down && !q40_off) down_q40_launch(T, w, jobs, njobs, njobs_max, in, (float*) out, s);
+            else moe_launch<T_Q4_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T);
+            break;
+        }
         case T_Q8_0: moe_launch<T_Q8_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_IQ4_NL: moe_launch<T_IQ4_NL>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_IQ4_XS: moe_launch<T_IQ4_XS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
