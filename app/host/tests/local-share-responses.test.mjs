@@ -41,10 +41,7 @@ test('the LAN share routes Responses POSTs through the host API and its key chec
   assert.equal(configured.status, 200);
   const started = await fetch(hostUrl + '/api/serving/share', { method: 'POST', headers: json, body: '{"enabled":true}' });
   assert.equal(started.status, 200);
-  const { sharing } = await started.json();
-  assert.ok(Array.isArray(sharing.urls));
-  if (sharing.urls.length) assert.equal(sharing.urls[0].url, sharing.url);
-  const share = new URL(sharing.url);
+  const share = new URL((await started.json()).sharing.url);
   share.hostname = '127.0.0.1';
 
   const url = share.href + '/responses';

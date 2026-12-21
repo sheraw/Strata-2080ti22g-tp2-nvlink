@@ -23,7 +23,8 @@ split shards must finish downloading before packing. Pass the snapshot filename,
 
 ## Preparation
 
-Python needs numpy and regex. The pack tools carry their own GGUF reader and writer.
+Python needs numpy and regex. The pack tools carry their own gguf-py; `STRATA_GGUF_PY` can point to another
+`gguf-py` directory.
 
 ```sh
 terminal/.venv/bin/python terminal/tools/iq_pack.py \

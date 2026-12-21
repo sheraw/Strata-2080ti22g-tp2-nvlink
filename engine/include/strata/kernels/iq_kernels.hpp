@@ -82,19 +82,19 @@ void iq_xmx_grouped(int ty, const uint8_t* const* a, const uint8_t* const* b, co
 /// `grid_groups` (1 .. cap_groups; 0 = cap_groups) groups run side by side, a block row each striding over the rest:
 /// a call that usually has few groups or none (the verify window's PCIe share) launches less for the ones it does
 /// not have.  The results do not depend on it.
-/// 9th-route Q8_0 shared expert folded into q4_lite (N=2048, FF=512, T<=8) routed MoE (STRATA_MOE_SH9).
-bool native_expert_sh9_enabled();
-bool native_expert_sh9_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
-bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
-                               const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
-                               int64_t cap_groups, int64_t cap_entries, const void* x_q8_1, void* scratch, float* out,
-                               const void* sh_gate, const void* sh_up, const void* sh_down, void* sh_hq, float* sh_out,
-                               int sh_ntok, void* stream);
-
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups = 0);
+/// CUDA/HIP sampling entry point; production selection and arithmetic are native_expert_grouped's.
+/// Optional device `timing` has six unsigned-long-long slots: start, after GU, after SwiGLU/q8_1, end
+/// (nanoseconds), actual group count, and grp_start[n_groups] - grp_start[0] (actual expert-token entries).
+/// Start clears all four stamps. Fused GU/activation writes the same boundary to slots 1 and 2;
+/// whole-pipeline alternatives leave slots 1 and 2 zero. Null adds no sampling kernels.
+void native_expert_grouped_sampled(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                   const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
+                                   int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
+                                   int64_t grid_groups = 0, unsigned long long* timing = nullptr);
 /// OWN-I8 (research, off by default): the same call as `native_expert_grouped` on our own int8 dot-product kernels - a tile of
 /// 64 weight rows x 32..64 entries per block, each weight sub-block decoded once per tile into int8 in shared memory, `dp4a`
 /// products, SwiGLU and the q8_1 quantization of H in the gate/up epilogue (gate/up never go to memory).  For cards with no
@@ -160,6 +160,9 @@ bool native_expert_nib_variant_attr(int v, int gu_type, int* regs, int* local_by
 /// The bench only: the AMD kernel layout (STRATA_EXP_MODE values; -1 = the environment's) and the phase
 /// (0 all, 1 gate/up + SwiGLU + quantize, 2 down, 3 gate/up only).
 void native_expert_set_mode(int mode, int phase);
+/// Bench only: IQ3 fused GU override (-1 environment, 0 reference, 1 candidate).
+/// Does not alter the down-mode selection. Set before capture/launch, on the host thread.
+void native_expert_set_iq3_fused_gu(int on);
 
 /// APR (prism.hadamard): y = H_block (signs * x) per block of `block` values of each of `rows` rows of `width`
 /// (x == y allowed).  `signs`: a device vector of `width` signs, or nullptr (identity).  The same floats as the CPU's

@@ -920,8 +920,6 @@ kernel void ink_mpp_relpos_gqa_pf(
     const int k_min = A.is_swa ? max(0, qpos0 - A.swa_win + 1) : 0;
     const int k_max = qpos0 + q_valid;  // exclusive
     const size_t slot_kv_base = (size_t)A.slot * A.kv_stride;
-    const int kv_stride = A.kv_stride;
-    int k0_idx = (A.is_swa && k_min < k_max) ? (k_min % kv_stride) : k_min;
 
     for (int k0 = k_min; k0 < k_max; k0 += 64) {
         // 1. Stage K[64, 128] into sKV (128 threads x 8 uint4 = 64*128 halfs)
@@ -932,8 +930,7 @@ kernel void ink_mpp_relpos_gqa_pf(
             const int kpos = k0 + int(kr);
             uint4 kv = uint4(0u);
             if (kpos < k_max) {
-                int kidx = k0_idx + int(kr);
-                if (A.is_swa && kidx >= kv_stride) kidx -= kv_stride;
+                const int kidx = A.is_swa ? (kpos & 1023) : kpos;
                 const size_t off = ((slot_kv_base + kidx) * 8 + kh) * 128 + kc;
                 kv = *((device const uint4*)(k_cache + off));
             }
@@ -1018,8 +1015,7 @@ kernel void ink_mpp_relpos_gqa_pf(
             const int kpos = k0 + int(vr);
             uint4 vv = uint4(0u);
             if (kpos < k_max) {
-                int kidx = k0_idx + int(vr);
-                if (A.is_swa && kidx >= kv_stride) kidx -= kv_stride;
+                const int kidx = A.is_swa ? (kpos & 1023) : kpos;
                 const size_t off = ((slot_kv_base + kidx) * 8 + kh) * 128 + vc;
                 vv = *((device const uint4*)(v_cache + off));
             }
@@ -1028,9 +1024,6 @@ kernel void ink_mpp_relpos_gqa_pf(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         opPV.run(tP, tKV, accO);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        k0_idx += 64;
-        if (A.is_swa && k0_idx >= kv_stride) k0_idx -= kv_stride;
     }
 
     // 6. Final deferred-sink normalization + fused sigmoid(gate) -> attn_out[q0+r, h, 0..127]
@@ -2086,10 +2079,8 @@ kernel void ink_mpp_relpos_gqa_pf_v2(
     const int k_min = A.is_swa ? max(0, qpos0 - A.swa_win + 1) : 0;
     const int k_max = qpos0 + q_valid;
     const size_t slot_kv_base = (size_t)A.slot * A.kv_stride;
-    const int kv_stride = A.kv_stride;
-    int k0_idx = (A.is_swa && k_min < k_max) ? (k_min % kv_stride) : k_min;
 
-    auto stage_kv = [&](device const half* cache_h, device const half* pf_h, int k0, int k0_mod) {
+    auto stage_kv = [&](device const half* cache_h, device const half* pf_h, int k0) {
         for (int p = 0; p < 8; ++p) {
             const uint idx = uint(p * 128) + tid;
             const uint kr = idx >> 4;
@@ -2099,19 +2090,18 @@ kernel void ink_mpp_relpos_gqa_pf_v2(
                 if (A.use_pf_kv != 0 && kpos >= A.pos0) {
                     const size_t poff = ((size_t)(kpos - A.pos0) * 8 + kh) * 128 + kc;
                     *((threadgroup uint4*)(sKV + kr * 128u + kc)) = *((device const uint4*)(pf_h + poff));
-                } else {
-                    int kidx = k0_mod + int(kr);
-                    if (A.is_swa && kidx >= kv_stride) kidx -= kv_stride;
+                } else if (A.kv_fp8 == 0) {
+                    const int kidx = A.is_swa ? (kpos & 1023) : kpos;
                     const size_t off = ((slot_kv_base + kidx) * 8 + kh) * 128 + kc;
-                    if (A.kv_fp8 == 0) {
-                        *((threadgroup uint4*)(sKV + kr * 128u + kc)) = *((device const uint4*)(cache_h + off));
-                    } else {
-                        device const uchar* cp = ((device const uchar*)cache_h) + off;
-                        *((threadgroup half4*)(sKV + kr * 128u + kc + 0)) = half4(
-                            mpp_e4m3_to_f32(cp[0]), mpp_e4m3_to_f32(cp[1]), mpp_e4m3_to_f32(cp[2]), mpp_e4m3_to_f32(cp[3]));
-                        *((threadgroup half4*)(sKV + kr * 128u + kc + 4)) = half4(
-                            mpp_e4m3_to_f32(cp[4]), mpp_e4m3_to_f32(cp[5]), mpp_e4m3_to_f32(cp[6]), mpp_e4m3_to_f32(cp[7]));
-                    }
+                    *((threadgroup uint4*)(sKV + kr * 128u + kc)) = *((device const uint4*)(cache_h + off));
+                } else {
+                    const int kidx = A.is_swa ? (kpos & 1023) : kpos;
+                    const size_t off = ((slot_kv_base + kidx) * 8 + kh) * 128 + kc;
+                    device const uchar* cp = ((device const uchar*)cache_h) + off;
+                    *((threadgroup half4*)(sKV + kr * 128u + kc + 0)) = half4(
+                        mpp_e4m3_to_f32(cp[0]), mpp_e4m3_to_f32(cp[1]), mpp_e4m3_to_f32(cp[2]), mpp_e4m3_to_f32(cp[3]));
+                    *((threadgroup half4*)(sKV + kr * 128u + kc + 4)) = half4(
+                        mpp_e4m3_to_f32(cp[4]), mpp_e4m3_to_f32(cp[5]), mpp_e4m3_to_f32(cp[6]), mpp_e4m3_to_f32(cp[7]));
                 }
             } else {
                 *((threadgroup uint4*)(sKV + kr * 128u + kc)) = uint4(0u);
@@ -2121,7 +2111,7 @@ kernel void ink_mpp_relpos_gqa_pf_v2(
 
     for (int k0 = k_min; k0 < k_max; k0 += 64) {
         // 1. Stage K[64, 128] into sKV AND stage RelPos window [d_base..d_base+95] into SLM sRel!
-        stage_kv(k_cache, pf_k_f16, k0, k0_idx);
+        stage_kv(k_cache, pf_k_f16, k0);
         const int d_base = max(0, qpos0 - (k0 + 63));
         for (uint idx = tid; idx < 96u * 4u; idx += 128u) {
             const int dr = int(idx >> 2);
@@ -2198,13 +2188,10 @@ kernel void ink_mpp_relpos_gqa_pf_v2(
             }
         }
 
-        stage_kv(v_cache, pf_v_f16, k0, k0_idx);
+        stage_kv(v_cache, pf_v_f16, k0);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         opPV.run(tP, tKV, accO);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        k0_idx += 64;
-        if (A.is_swa && k0_idx >= kv_stride) k0_idx -= kv_stride;
     }
 
     if (int(tid) < q_valid) {

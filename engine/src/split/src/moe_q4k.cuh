@@ -74,15 +74,14 @@ __device__ __forceinline__ void q4k_groups(const char* wrow, int lane8, int n, c
     }
 }
 
-// the lane's groups in two passes, the second's loads after the first's dots (a compiler barrier between): all five
-// held at once took the registers of 3 blocks an SM. Each token's sum takes the groups in the same order
+// the lane's groups loaded together, then their dots (the kernel-iter probe's t256_s1 arm, 2026-12-16): hoisting all
+// Q4K_GPL groups into one pass was bit-identical and faster at every window size measured on 2x RTX 2080 Ti
+// (2 rows -10.3%, 3 rows -2.0%..-3.0%, 16 rows -4.7%; probe: strata-build/probe-moe). A two-pass split was the
+// earlier choice for register occupancy; the measurement says the extra memory-level parallelism wins here.
 template <int TT>
 __device__ __forceinline__ void q4k_row(const char* wrow, int lane8, int n, const block_q8_1* y, const int* ys, int y_stride,
                                         float* tmp) {
-    constexpr int SPLIT = (Q4K_GPL + 1) / 2;
-    q4k_groups<0, SPLIT>(wrow, lane8, n, y, ys, y_stride, tmp);
-    asm volatile("" ::: "memory");
-    q4k_groups<SPLIT, Q4K_GPL>(wrow, lane8, n, y, ys, y_stride, tmp);
+    q4k_groups<0, Q4K_GPL>(wrow, lane8, n, y, ys, y_stride, tmp);
 }
 
 // sd.rows: the launch's first sd_rows rows of blocks make the shared expert's swiglu and down, a q8s block or two each

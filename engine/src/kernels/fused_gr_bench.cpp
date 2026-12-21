@@ -62,10 +62,26 @@ int main(int argc, char** argv) {
     if (std::getenv("STRATA_GR_V3") == nullptr) setenv("STRATA_GR_V3", "0", 1);
 #endif
     setvbuf(stdout, nullptr, _IONBF, 0);
+    // Verify plain/split/staged against every output before timing. Unlike this bench's
+    // fast=2 arm (Q8 weights), this check exercises the BF16 staged implementation.
+    K::fused_gr_check();
+    const char* l1_75 = std::getenv("STRATA_HC_DOWN_L1_75");
+    std::printf("BF16 verified HC variant %d (1=plain, 2=split, 3=staged); STRATA_HC_FUSED_T1=%s\n",
+                K::fused_gr_variant(), std::getenv("STRATA_HC_FUSED_T1") ? std::getenv("STRATA_HC_FUSED_T1") : "unset");
+    if (l1_75) std::printf("Requested STRATA_HC_DOWN_L1_75=%s\n", l1_75);
     const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
     const int t_lo = argc > 2 ? std::atoi(argv[2]) : 1, t_hi = argc > 3 ? std::atoi(argv[3]) : 6;
     const int cold_sets = argc > 4 ? std::atoi(argv[4]) : 0;
     const int N = 2560, HC = 4, D = N * HC, LR = 320, TM = K::kFusedGrMaxT;
+    if (iters < 2 || t_lo < 1 || t_hi < t_lo || t_hi > TM || cold_sets < 0) {
+        std::fprintf(stderr, "usage: fused_gr_bench [iters >= 2] [T min 1..8] [T max 1..8] [cold sets >= 0]\n");
+        return 2;
+    }
+    auto check_cuda = [](cudaError_t e) {
+        if (e == cudaSuccess) return;
+        std::fprintf(stderr, "fused_gr_bench: GPU operation failed: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    };
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto fill = [&](std::vector<float>& v, float sc) { for (auto& x : v) x = sc * nd(rng); };
@@ -115,24 +131,37 @@ int main(int argc, char** argv) {
                 }
                 std::vector<float> out[2];
                 for (int f = 0; f < 2; ++f) {
-                    cudaMemcpy(dR, R.data(), R.size() * 4, cudaMemcpyHostToDevice);
-                    cudaMemset(dlo, 0xff, (size_t) TM * LR * 4);
-                    cudaMemset(drs, 0xff, (size_t) TM * HC * 4);
-                    cudaMemset(dio, 0xff, (size_t) TM * HC * 4);
-                    cudaMemset(dmix, 0xff, (size_t) TM * N * 4);
+                    check_cuda(cudaMemcpy(dR, R.data(), R.size() * 4, cudaMemcpyHostToDevice));
+                    check_cuda(cudaMemset(dlo, 0xff, (size_t) TM * LR * 4));
+                    check_cuda(cudaMemset(drs, 0xff, (size_t) TM * HC * 4));
+                    check_cuda(cudaMemset(dio, 0xff, (size_t) TM * HC * 4));
+                    check_cuda(cudaMemset(dmix, 0xff, (size_t) TM * N * 4));
                     K::fused_gr_set_fast(f);
                     K::fused_gr_read_multi(a, T, dxn, s);
-                    cudaStreamSynchronize(s);
+                    check_cuda(cudaStreamSynchronize(s));
                     auto& o = out[f];
                     o.resize((size_t) TM * (D + LR + HC + HC + N));
                     float* p = o.data();
-                    cudaMemcpy(p, dR, (size_t) TM * D * 4, cudaMemcpyDeviceToHost); p += (size_t) TM * D;
-                    cudaMemcpy(p, dlo, (size_t) TM * LR * 4, cudaMemcpyDeviceToHost); p += (size_t) TM * LR;
-                    cudaMemcpy(p, drs, (size_t) TM * HC * 4, cudaMemcpyDeviceToHost); p += (size_t) TM * HC;
-                    cudaMemcpy(p, dio, (size_t) TM * HC * 4, cudaMemcpyDeviceToHost); p += (size_t) TM * HC;
-                    cudaMemcpy(p, dmix, (size_t) TM * N * 4, cudaMemcpyDeviceToHost);
+                    check_cuda(cudaMemcpy(p, dR, (size_t) TM * D * 4, cudaMemcpyDeviceToHost)); p += (size_t) TM * D;
+                    check_cuda(cudaMemcpy(p, dlo, (size_t) TM * LR * 4, cudaMemcpyDeviceToHost)); p += (size_t) TM * LR;
+                    check_cuda(cudaMemcpy(p, drs, (size_t) TM * HC * 4, cudaMemcpyDeviceToHost)); p += (size_t) TM * HC;
+                    check_cuda(cudaMemcpy(p, dio, (size_t) TM * HC * 4, cudaMemcpyDeviceToHost)); p += (size_t) TM * HC;
+                    check_cuda(cudaMemcpy(p, dmix, (size_t) TM * N * 4, cudaMemcpyDeviceToHost));
                 }
-                const bool same = std::memcmp(out[0].data(), out[1].data(), out[0].size() * 4) == 0;
+                const auto finite = [&](const std::vector<float>& o) {
+                    const int widths[] = {D, LR, HC, HC, N};
+                    const bool written[] = {true, true, true, inject, true};
+                    const float* p = o.data();
+                    for (int field = 0; field < 5; ++field) {
+                        const int width = widths[field];
+                        if (written[field] &&
+                            !std::all_of(p, p + (size_t) T * width, [](float v) { return std::isfinite(v); })) return false;
+                        p += (size_t) TM * width;
+                    }
+                    return true;
+                };
+                const bool same = finite(out[0]) && finite(out[1]) &&
+                                  std::memcmp(out[0].data(), out[1].data(), out[0].size() * 4) == 0;
                 double us[2] = {1e30, 1e30};
                 for (int round = 0; round < 3; ++round)
                     for (int f = 0; f < 2; ++f) {

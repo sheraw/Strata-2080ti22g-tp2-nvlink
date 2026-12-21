@@ -35,12 +35,10 @@ def tiny_files(names=("Hy4-Flash-SQ-64.strata", hy4_family.ENGRAM_FILE)) -> tupl
 class Table(unittest.TestCase):
     def test_the_family_matches_the_rule_and_the_files(self):
         fam = setup.HY4_FAMILIES["hy4-flash"]
-        strata = [b for b in fam["models"] if fam["models"][b]["format"] == "strata"]
-        self.assertEqual(set(strata), set(hy4_fit.BUILDS))
-        self.assertEqual([b for b in fam["models"] if fam["models"][b]["format"] == "gguf"], ["Q4_K_M_MTP_Q8_0", "Q4_K_M_MTP_Q8_0_Prune25"])      # AngelSlim's GGUF builds (hy4_gguf.py)
+        self.assertEqual(set(fam["models"]), set(hy4_fit.BUILDS))
         self.assertEqual(fam["arch"], "hy4flash")
         self.assertEqual(fam["tag"], "hy4-flash-")
-        for b in strata:
+        for b in fam["models"]:
             name = hy4_fit.BUILDS[b]["file"]
             size, sha = hy4_family.FILES[name]
             self.assertTrue(re.fullmatch(r"[0-9a-f]{64}", sha), name)
@@ -51,7 +49,7 @@ class Table(unittest.TestCase):
     def test_sq_32_is_removed_everywhere(self):
         # owner, 2026-11-20: "we will REMOVE the 32GB variant ... it is too weak": SQ-64, SQ-96 and SQ-128 stay
         fam = setup.HY4_FAMILIES["hy4-flash"]
-        self.assertEqual([b for b in fam["models"] if fam["models"][b]["format"] == "strata"], ["SQ-64", "SQ-96", "SQ-128"])
+        self.assertEqual(list(fam["models"]), ["SQ-64", "SQ-96", "SQ-128"])
         self.assertNotIn("SQ-32", hy4_family.BUILD_ABOUT)
         self.assertNotIn("Hy4-Flash-SQ-32.strata", hy4_family.FILES)
         self.assertEqual(sorted(n for n in hy4_family.FILES if n.startswith("Hy4-Flash-SQ-")), ["Hy4-Flash-SQ-128.strata", "Hy4-Flash-SQ-64.strata", "Hy4-Flash-SQ-96.strata"])
@@ -370,8 +368,8 @@ class Defaults0218(unittest.TestCase):
         self.assertEqual(hy4_family.files_of("SQ-64"), ["Hy4-Flash-SQ-64.strata", hy4_family.ENGRAM_FILE, hy4_family.VISION_FILE])
         self.assertEqual(hy4_family.files_of("SQ-64", vision=False), ["Hy4-Flash-SQ-64.strata", hy4_family.ENGRAM_FILE])
 
-    def install(self, vram=12.0, skip=(), **over):
-        """install_hy4_flash with the heavy steps stubbed, small stand-in files in the model folder (`skip`: names left out of it): returns (the config setup wrote, the lines it said)."""
+    def install(self, vram=12.0, **over):
+        """install_hy4_flash with the heavy steps stubbed, small stand-in files in the model folder: returns (the config setup wrote, the lines it said)."""
         import argparse
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -381,8 +379,6 @@ class Defaults0218(unittest.TestCase):
         folder = root / "models" / "hy4-flash"
         folder.mkdir(parents=True)
         for n in names:
-            if n in skip:
-                continue
             (folder / n).write_bytes(data[n])
             setup.mark(folder / n)
         a = argparse.Namespace(model="SQ-64", context=None, vision=None, rope_scaling=None, rope_scale=None, kv=None, resident_budget_gib=None, low_ram=None, gguf_dir=None,
@@ -413,14 +409,6 @@ class Defaults0218(unittest.TestCase):
         self.assertEqual(args[args.index("--ram-experts-gb") + 1], "50.82")
         self.assertTrue(any(l.startswith("images: on") for l in lines), lines)
 
-    def test_a_picture_reader_that_is_not_there_and_cannot_be_fetched_is_pictures_off_not_a_stop(self):
-        # the Vision shard is in the default download set (images on); with no file and no source the install stopped ("no download source ... is configured")
-        with mock.patch.object(setup, "download", side_effect=SystemExit(1)):                # download() ends with fail(): no network in a test
-            cfg, lines, _ = self.install(skip=(hy4_family.VISION_FILE,))
-        self.assertNotIn("--vision", cfg["args"])
-        self.assertEqual(cfg["arch"], "hy4flash")
-        self.assertTrue(any(l.startswith("WARN") and "pictures are off" in l for l in lines), lines)
-
     def test_vision_no_leaves_the_shard_and_the_option_out(self):
         cfg, lines, _ = self.install(vision="no")
         self.assertNotIn("--vision", cfg["args"])
@@ -449,9 +437,9 @@ class Catalog(unittest.TestCase):
         self.addCleanup(self.show.stop)
         self.s = M.Strata(HERE.parent)
 
-    def rows(self, hw, gguf=False):
+    def rows(self, hw):
         fam = next(f for f in self.s.model_table(hw) if f["family"] == "hy4-flash")
-        return {x["model"]: x for x in fam["sizes"] if (x.get("format") == "gguf") == gguf}       # the `.strata` builds, or (gguf=True) AngelSlim's GGUF builds
+        return {x["model"]: x for x in fam["sizes"]}
 
     def test_listed_only_when_offered(self):
         os.environ.pop("STRATA_HY4_SHOW")

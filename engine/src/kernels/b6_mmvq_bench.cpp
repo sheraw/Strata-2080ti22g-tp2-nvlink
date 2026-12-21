@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <random>
 #include <vector>
 
@@ -123,6 +124,9 @@ int main(int argc, char** argv) {
     if (!ck(cudaGetDeviceCount(&n_dev), "device count")) return 1;
     const int only = argc > 2 ? std::atoi(argv[2]) : -1;
     const int bmode = argc > 3 ? std::atoi(argv[3]) : 1;
+    const char* mlp = std::getenv("STRATA_BENCH_Q6_MLP");
+    const char* raw_q6 = std::getenv("STRATA_BENCH_Q6_WEIGHTS");
+    const bool test_mlp = mlp && std::strcmp(mlp, "1") == 0;
     long long bad = 0;
     for (int dev = 0; dev < n_dev; ++dev) {
         if (only >= 0 && dev != only) continue;
@@ -138,6 +142,8 @@ int main(int argc, char** argv) {
         std::vector<cudaEvent_t> ev((size_t) 2 * reps);
         for (auto& e : ev) cudaEventCreate(&e);
         for (const Case& c : CASES) {
+            const bool q6_out = c.type == 14 && c.n_in == 6144 && c.n_out == 2560;
+            if (raw_q6 && !q6_out) continue;
             if (c.type != 30 && !K::native_mmvq_supported(c.type)) {
                 std::printf("%-18s unsupported type %d\n", c.name, c.type);
                 continue;
@@ -146,7 +152,13 @@ int main(int argc, char** argv) {
             Buf b;
             b.wbytes = c.type == 30 ? (size_t) c.n_in * c.n_out * 2 : K::native_mmvq_weight_bytes(c.type, c.n_in, c.n_out);
             std::vector<uint8_t> w(b.wbytes);
-            if (c.type == 30) {
+            if (raw_q6) {
+                std::ifstream in(raw_q6, std::ios::binary);
+                if (!in.read(reinterpret_cast<char*>(w.data()), w.size()) || in.peek() != std::char_traits<char>::eof()) {
+                    std::fprintf(stderr, "invalid Q6_K tensor byte count\n");
+                    return 1;
+                }
+            } else if (c.type == 30) {
                 std::normal_distribution<float> nd(0.f, 0.05f);
                 auto* p = (uint16_t*) w.data();
                 for (size_t i = 0; i < b.wbytes / 2; ++i) p[i] = bf16(nd(rng));
@@ -189,8 +201,10 @@ int main(int argc, char** argv) {
                 call(c, b, 0, T, ya, s);
                 for (int j = 0; j < T; ++j) call_col(c, b, j, y1, s);
                 K::native_mmvq_set_b6_rows(bmode);
+                if (q6_out && T == 1) K::native_q6_mmvq_mlp_tune(test_mlp ? 1 : 0);
                 const double tb = median_ms(c, b, T, reps, s, ev);
                 call(c, b, 0, T, yb, s);
+                if (q6_out && T == 1) K::native_q6_mmvq_mlp_tune(0);
                 K::native_mmvq_set_b6_rows(0);
                 if (!ck(cudaStreamSynchronize(s), "run")) return 1;
                 cudaMemcpy(ha.data(), ya, ha.size() * 4, cudaMemcpyDeviceToHost);

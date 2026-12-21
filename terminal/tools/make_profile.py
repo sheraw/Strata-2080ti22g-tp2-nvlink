@@ -110,11 +110,11 @@ def main():
     ap.add_argument("--n-expert", type=int, default=N_EXPERT, help="experts per layer (default 512)")
     ap.add_argument("--n-layer", type=int, default=N_LAYER, help="routing layers (default 48; q4_lite is 40)")
     a = ap.parse_args()
+
+    ne = a.n_expert
     if a.n_layer <= 0:
         ap.error("--n-layer must be positive")
     N_LAYER = a.n_layer
-
-    ne = a.n_expert
     freq = defaultdict(int)
     for t in a.traces:
         for p, c in read_trace(t, ne).items():

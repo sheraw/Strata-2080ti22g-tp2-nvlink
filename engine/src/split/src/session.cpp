@@ -592,6 +592,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             qs.assign(drafts.size(), Dist{});
             continue;
         }
+        if (!e_.mtp_on()) {   // no drafter at all (sfnx --draft none): each round verifies its one row and nothing is drafted
+            drafts.clear(), qs.clear();
+            continue;
+        }
         Dist q1;
         const int d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
         if (!speculate) {

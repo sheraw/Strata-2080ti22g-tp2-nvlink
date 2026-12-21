@@ -24,7 +24,20 @@ constexpr int NCARD = FNX_NCARD;
 #ifndef FNX_27B
 #error "FNX_27B is unset: build through the Makefile (make FNX_MODEL=fnx or 27b)"
 #endif
-#if FNX_27B
+// The Qwen4-35B-A3B (q4_lite) split, opt-in: -DSTRATA_SPLIT_MODEL=q4lite passes FNX_Q4LITE=1.  A build without it defines nothing here and
+// compiles exactly the geometry it compiled before (FNX_Q4LITE 0), so the Flash-Next and 27B paths are untouched.
+#ifndef FNX_Q4LITE
+#define FNX_Q4LITE 0
+#endif
+#if FNX_Q4LITE
+// qwen4exp at the q4_lite shape: hidden 2048, 40 trunk layers, 16:2 attention heads of 256, 30 recurrent + 10 sparse-attention layers
+// (full_attention_interval 4), 256 experts top-8 of 512, hyper-connection rank 256.
+constexpr int N = 2048, HC = 4, D = N * HC, LR = 288;   // the model's low rank is 256; the file is padded to 288 so the FNX HC tiling
+                                                         // (H_SL 512, H_RPG 96) gives H_NS 16 x H_RG 4 = 64 blocks of 32 up columns = 2048 = N
+constexpr int NL = 40, NEXP = 256, TOPK = 8, FF = 512, FF_SH = 512;
+constexpr int NKH = 16, NVH = 32, HS = 128;            // recurrent: key heads, value heads, head size
+constexpr int NQH = 16, NKVH = 2, HD = 256, NROT = 64; // attention
+#elif FNX_27B
 constexpr int N = 5120, HC = 4, D = N * HC, LR = 320;
 constexpr int NL = 64, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
 constexpr int NKH = 16, NVH = 48, HS = 128;            // recurrent: key heads, value heads, head size
@@ -50,7 +63,7 @@ constexpr int EXPERT_WINDOW_SLOTS = 2 * MAXT * TOPK;
 constexpr int QSA_KEY = 128;
 constexpr int QSA_HEADS = 4;                             // indexer query heads: the qk projection is QSA_HEADS + 1 of these
 constexpr int QSA_TOP_K = 2048;                          // indexer positions kept (metadata top_k): qsa.cuh's QSA_TOP is this over the pool
-constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 160;
+constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = N / PLE_HEADS;   // 160 on Flash-Next's 2560, 128 on q4_lite's 2048
 
 }  // namespace fnx
 

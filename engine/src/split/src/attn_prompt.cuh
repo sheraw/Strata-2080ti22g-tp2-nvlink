@@ -61,15 +61,15 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
             r[i] = make_uint4(0, 0, 0, 0);
             if (pp < nr) {
                 const int pos = list ? list[c + pp] : c + pp;
-                if (g.q8) {   // 8 int8 values and their group's scale, as 8 halves
+                if (g.q8) {   // 8 int8 values and their group's scale, as 8 halves via half2 SIMD
                     const size_t at = kvq_row(g, pos) + (size_t) kvh * HD + d8 * 8;
                     const uint2 q = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(base) + at);
-                    const float d = __half2float(base[kvq_scale(g, pos) + ((size_t) kvh * HD + d8 * 8) / KV8_GROUP]);
+                    const __half2 dh2 = __half2half2(base[kvq_scale(g, pos) + ((size_t) kvh * HD + d8 * 8) / KV8_GROUP]);
                     const int8_t* qb = reinterpret_cast<const int8_t*>(&q);
-                    __align__(16) __half h[8];
+                    __half2* h2 = reinterpret_cast<__half2*>(&r[i]);
 #pragma unroll
-                    for (int k = 0; k < 8; ++k) h[k] = __float2half_rn(qb[k] * d);
-                    r[i] = *reinterpret_cast<const uint4*>(h);
+                    for (int k = 0; k < 4; ++k)
+                        h2[k] = __hmul2(__halves2half2(__short2half_rn((short) qb[2 * k]), __short2half_rn((short) qb[2 * k + 1])), dh2);
                 } else {
                     r[i] = *reinterpret_cast<const uint4*>(base + kvp_row(g, pos) + (size_t) kvh * HD + d8 * 8);
                 }

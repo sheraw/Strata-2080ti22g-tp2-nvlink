@@ -62,7 +62,8 @@ struct CardBuf {
     // QSA per attention layer (and the draft layer's): the raw-key ring and the pooled keys (f16); shared scratch
     std::vector<uint16_t*> qsa_ring, qsa_pooled;
     uint16_t *mtp_qsa_ring = nullptr, *mtp_qsa_pooled = nullptr;
-    float *qsa_y, *qsa_q, *qsa_scores;
+    float *qsa_y, *qsa_q;
+    uint16_t* qsa_scores;
     int *qsa_cells, *qsa_ncells;
     float* ple_hist;
     // what commit() cuts a window back to: the state after each row, each kept count's histories

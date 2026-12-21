@@ -106,11 +106,14 @@ Args parse_args(int argc, char** argv) {
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
     if (const char* e = std::getenv("FNX_DRAFT"); e && e[0]) a.draft = e;
-    if (a.draft != "mtp" && a.draft != "dflash2") throw std::runtime_error("--draft takes mtp or dflash2");
+    if (a.draft != "mtp" && a.draft != "dflash2" && a.draft != "none") throw std::runtime_error("--draft takes mtp, dflash2 or none");
     if (a.draft == "dflash2") {
         if (a.gguf.empty() || a.draft_model.empty() || (a.draft_vocab.empty() && a.mtp_dir.empty()))
             throw std::runtime_error("--draft dflash2 needs --native, --draft-model PACK and --draft-vocab FILE (or --mtp DIR for DIR/draft_vocab.bin)");
         if (a.draft_vocab.empty()) a.draft_vocab = a.mtp_dir + "/draft_vocab.bin";
+    } else if (a.draft == "none") {
+        if (a.gguf.empty()) throw std::runtime_error("--native is required");
+        a.K = 1;                         // no drafter: nothing to verify beyond the single token
     } else if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
@@ -864,6 +867,10 @@ struct Server {
                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,
                      st.generated * 1000.0 / std::max(1.0, st.decode_ms), st.drafts_accepted, st.drafts_offered, st.rounds, st.lookup_rounds,
                      st.decode_ms / std::max(1, st.rounds));
+        if (fnx::env_flag("FNX_DECODE_STATS"))
+            std::fprintf(stderr, "sfnx: decode stats: verify wall %.1f gpu %.1f launch %.1f | draft %.1f gpu %.1f calls %d | commit %.1f | host rest %.1f | %d rounds\n",
+                         st.verify_ms, st.verify_gpu_ms, st.launch_ms, st.draft_ms, st.draft_gpu_ms, st.draft_calls, st.commit_ms,
+                         st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms, st.rounds);
         slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
         save_routes();
     }
@@ -1125,12 +1132,12 @@ int main(int argc, char** argv) {
         if (a.draft == "dflash2") {
             df2.emplace();
             load_dflash2(*df2, *m, a);   // before the Engine: it sizes its K/V pool from what is left on the cards
-        } else {
+        } else if (a.draft == "mtp") {
             mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         }
         e.emplace(*m, a.max_ctx, a.batch);
         if (mtp) e->mtp_attach(*mtp);
-        else e->df2_attach(*df2);
+        else if (a.draft == "dflash2") e->df2_attach(*df2);   // --draft none: the engine runs without a drafter (lookup only)
     } catch (const std::exception& ex) {
         fail(ex);
     }

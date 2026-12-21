@@ -1,6 +1,7 @@
 // The parts of the Engine (engine.hpp) that do not depend on the model, for every model's build: see engine_parts.hpp.
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "optime.hpp"
 
 #include <cuda_runtime.h>
 #ifdef _WIN32
@@ -25,6 +26,13 @@
 #include <thread>
 
 namespace fnx {
+
+namespace optime {
+State& state() {
+    static State s;
+    return s;
+}
+}
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -348,8 +356,9 @@ void Engine::warm_graphs() {
     use_lane(0);
     reset();
     // the prompt path's buffers (and cuBLAS's) with a read of two chunks, every lane's rotary table
-    std::fprintf(stderr, "fnx: warm: prompt path (1100 tokens) ...\n");
-    prefill(std::vector<int>(1100, tok), tok);
+    static const int warm_tokens = [] { const char* e = std::getenv("FNX_WARM_TOKENS"); return e && e[0] ? std::atoi(e) : 1100; }();
+    std::fprintf(stderr, "fnx: warm: prompt path (%d tokens) ...\n", warm_tokens);
+    if (warm_tokens > 0) prefill(std::vector<int>(warm_tokens, tok), tok);
     std::fprintf(stderr, "fnx: warm: prompt path done\n");
     reset();
     for (CardBuf* b : cb_) {
@@ -358,7 +367,9 @@ void Engine::warm_graphs() {
             if (!D.mrope_buf) D.mrope_buf = dalloc<int>((size_t) max_ctx_ * 3);
     }
     std::fprintf(stderr, "fnx: warm: verify windows ...\n");
+    static const bool warm_verbose = std::getenv("FNX_WARM_VERBOSE") != nullptr;
     for (int T = 1; T <= MAXT; ++T) {
+        if (warm_verbose) std::fprintf(stderr, "fnx: warm verify T=%d\n", T);
         verify(std::vector<int>((size_t) T, tok));
         commit(1);
         if (T == 1 || T == MAXT) std::fprintf(stderr, "fnx: warm: verify %d rows done\n", T);
@@ -839,7 +850,9 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
         ck(cudaEventRecord(b.ev1, b.st), "event");
     };
-    if (dump) {
+    const bool eager = dump || std::getenv("FNX_EAGER") != nullptr;
+    if (eager) {
+        fnx::optime::begin_frame(cb_[0]->dev);
         each(upload);
         dump_dev("R0", -1, cb_[0]->R, T, ROW_W);
         enqueue(T, true);
@@ -891,6 +904,7 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
     last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     last_embed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     last_gpu_ms = gpu_ms;
+    if (eager) fnx::optime::end_frame(gpu_ms);
     return out;
 }
 

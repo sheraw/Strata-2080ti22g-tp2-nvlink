@@ -134,6 +134,76 @@ template <> struct MmTile<T_Q5_K> {
     }
     __device__ __forceinline__ void put(int k0, int, __half* sw) const { mm_put_k<true>(hd, qv, hv, live, k0, sw); }
 };
+// Q6_K blocks are 210 bytes (not a multiple of 16, unlike Q4_K 144 / Q5_K 176): a uint4 load at an odd block
+// offset is misaligned (cublas gemm 13 surfaced from the warm-up prefill). Two aligned 16-byte windows + shifts:
+// vectorized (v13's byte loop cost ~7% prefill).
+__device__ __forceinline__ uint4 mm_loadu4(const uint8_t* p) {
+    const uintptr_t a = (uintptr_t) p;
+    const uint32_t* q = reinterpret_cast<const uint32_t*>(a & ~(uintptr_t) 15);
+    uint32_t w[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) w[i] = q[i];
+    const int s = (int) (a & 15);
+    auto get = [&](int i) -> uint32_t {
+        const int bit = s * 8 + i * 32, wi = bit / 32, sh = bit % 32;
+        return sh ? ((w[wi] >> sh) | (w[wi + 1] << (32 - sh))) : w[wi];
+    };
+    return make_uint4(get(0), get(1), get(2), get(3));
+}
+// Q6_K (2026-12-17): 210-byte blocks: ql[128] low 4 bits, qh[64] high 2 bits in 4 two-bit fields per byte,
+// scales[16] one per 16-value sub-block, d f16. A 64-column step is two 32-value groups of the same nibble half;
+// the two MM_TPR threads take 16 values each (l0 = 16 * i) of both groups.
+template <> struct MmTile<T_Q6_K> {
+    uint4 qla, qlb, qh;   // ql[l0..l0+15], ql[32+l0..], qh[l0..l0+15] of this step
+    float d; int8_t s0, s1; bool live;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int) {
+        const int r = mm_kq_row(), i = mm_kq_part(), row = row0 + r, l0 = 16 * i;
+        live = row < nrows;
+        if (live) {
+            const int n = (k0 % 256) / 128, s = (k0 % 128) / 64;
+            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * 210;
+            qla = mm_loadu4(b + n * 64 + l0);
+            qlb = mm_loadu4(b + n * 64 + 32 + l0);
+            qh  = mm_loadu4(b + 128 + n * 32 + l0);
+            const int8_t* sc = (const int8_t*) b + 192 + n * 8 + 4 * s + i;
+            s0 = sc[0]; s1 = sc[2];
+            d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(b + 208)));
+        }
+    }
+    __device__ __forceinline__ void put(int k0, int, __half* sw) const {
+        const int r = mm_kq_row(), i = mm_kq_part(), l0 = 16 * i;
+        const int s = (k0 % 128) / 64;
+        __half2 lo[8], hi[8];
+        if (live) {
+            const __half2 ds0 = __float2half2_rn(d * s0), ds1 = __float2half2_rn(d * s1);
+            const __half2 m0 = __float2half2_rn(-32.f * d * s0), m1 = __float2half2_rn(-32.f * d * s1);
+            const uint32_t q[4] = {qla.x, qla.y, qla.z, qla.w}, q2[4] = {qlb.x, qlb.y, qlb.z, qlb.w};
+            const uint32_t h[4] = {qh.x, qh.y, qh.z, qh.w};
+            const __half2 k = mm_k1024();
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                uint32_t a = s ? ((q[w] >> 4) & 0x0F0F0F0Fu) : (q[w] & 0x0F0F0F0Fu);
+                uint32_t b = s ? ((q2[w] >> 4) & 0x0F0F0F0Fu) : (q2[w] & 0x0F0F0F0Fu);
+                const int sh = 4 * s;
+                a |= ((h[w] >> sh) & 0x03030303u) << 4;
+                b |= ((h[w] >> (sh + 2)) & 0x03030303u) << 4;
+                __half2 x0, x1;
+                mm_bytes_h2(a, k, x0, x1);
+                lo[2 * w] = __hfma2(x0, ds0, m0);
+                lo[2 * w + 1] = __hfma2(x1, ds0, m0);
+                mm_bytes_h2(b, k, x0, x1);
+                hi[2 * w] = __hfma2(x0, ds1, m1);
+                hi[2 * w + 1] = __hfma2(x1, ds1, m1);
+            }
+        } else {
+#pragma unroll
+            for (int l = 0; l < 8; ++l) lo[l] = hi[l] = __float2half2_rn(0.f);
+        }
+        __half* dst = sw + r * MM_LD + l0;
+        mm_store8(dst, lo);
+        mm_store8(dst + 32, hi);
+    }
+};
 template <> struct MmTile<T_Q5_1> {
     uint2 v[3];
     bool live, item;
@@ -299,7 +369,8 @@ constexpr size_t mm_smem() { return std::max(sizeof(__half) * (BM + PF_JOB) * MM
 // k-step, summed at the end.
 template <int TYPE, int BM>
 __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __restrict__ jobs, const int* __restrict__ njobs,
-                                                        const __half* __restrict__ x, int ldx, float* __restrict__ out) {
+                                                        const __half* __restrict__ x, int ldx, float* __restrict__ out,
+                                                        ScSh scsh) {
     using namespace nvcuda;
     constexpr int MM_NT = PF_JOB / 16;   // token tiles of a job
     constexpr int WR = BM / 32, WT = MM_THREADS / 32 / WR, TT = MM_NT / WT, NP = BM / MM_PASS, LO = 16 * TT;
@@ -307,12 +378,131 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
 #if FNX_ARCH < 80
     static_assert(PF_JOB == 64, "the m8n8k4 path is laid out for 64-row jobs");
 #endif
-    const int ji = blockIdx.y;
-    if (ji >= *njobs) return;
+    // FNX_PF_SH_MOE: the shared expert rides this launch: blockIdx.y == *njobs (the routed jobs fill y < *njobs).
+    const int nj = *njobs;
+    if (blockIdx.y > nj) return;
     __shared__ BigJob jb;
     extern __shared__ __align__(32) __half smem[];   // the weight tile (BM rows), then the activation rows (PF_JOB)
     __half* sw = smem;
     __half* sx = smem + BM * MM_LD;
+    if (blockIdx.y == nj) {
+        if (!scsh.on) return;
+        const int tr = blockIdx.x / scsh.rtiles, tt = blockIdx.x % scsh.rtiles;
+        if (tr >= scsh.ntr || tt >= scsh.rtiles) return;
+        const int row0s = tr * BM, t0 = tt * 16, nrows = scsh.m, ncols = scsh.ncols;
+        const int nr = min(16, scsh.ntok - t0);
+        // 128 threads fill the 64-row x 64-col weight tile and 16-token x 64-col activation tile per k-step
+        // (the same layout the routed path's MmTile::put / MmX::put use): each thread holds 8 columns of a row:
+        // column c = threadIdx.x % 8 * 8; 16 rows per pass (128/8) -> 4 passes for 64 rows; tokens 16 (= PF_JOB)
+        constexpr int WCOL = 8, WV8 = MM_KC / 8;   // 8 threads per row
+        const int c8 = (threadIdx.x % WV8) * 8, rpass = threadIdx.x / WV8;   // rpass in 0..15
+        const __half* wf = reinterpret_cast<const __half*>(scsh.wf);
+        const __half* xf = reinterpret_cast<const __half*>(scsh.x);
+        const int8_t* wq = scsh.wq;
+        const uint16_t* wd = scsh.wd;
+        const int8_t* tq = scsh.tq;
+        const float* td = scsh.td;
+        auto sload = [&](int k0, int kc, __half* sw_, __half* sx_) {
+            // weight tile rows row0s + 0..BM-1, columns k0 + c8 .. +7 (f16 or Q8S dequant)
+            for (int rp2 = rpass; rp2 < BM; rp2 += MM_THREADS / WV8) {
+                const int row = row0s + rp2;
+                if (row >= nrows) continue;
+                __half* dst = sw_ + rp2 * MM_LD + c8;
+                if (!wq) {
+                    const __half* src = wf + (size_t) row * ncols + k0 + c8;
+                    if (c8 + 8 <= kc) *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+                } else {
+                    const int8_t* q = wq + (size_t) row * ncols + k0 + c8;
+                    const float d = __half2float(__ushort_as_half(wd[(size_t) row * (ncols / 32) + (k0 + c8) / 32]));
+                    for (int e = 0; e < 8; ++e) dst[e] = __float2half(d * (float) q[e]);
+                }
+            }
+            // activation tile: 16 tokens (t0 + j), columns k0 + c8..+7 (f16 x or dequant of the q8_1 twin)
+            {
+                const int jtok = rpass;   // 0..15 token row (rpass < 16)
+                const int tok = t0 + jtok;
+                if (tok < scsh.ntok) {
+                    __half* dst = sx_ + jtok * MM_LD + c8;
+                    if (!wq) {
+                        const __half* src = xf + (size_t) tok * ncols + k0 + c8;
+                        if (c8 + 8 <= kc) *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+                    } else {
+                        const int8_t* a = tq + (size_t) tok * ncols + k0 + c8;
+                        const float da = td[(size_t) tok * (ncols / 32) + (k0 + c8) / 32];
+                        for (int e = 0; e < 8; ++e) dst[e] = __float2half(da * (float) a[e]);
+                    }
+                }
+            }
+        };
+        // the same warp/accumulator layout as a routed job of 16 tokens: KEEP the routed code path for the mma,
+        // here a simplified copy for HMMA.884 (sm_75): the block runs all BM rows (2 row tiles per warp), 16 tokens.
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, q = (lane >> 2) & 3, rl = (lane & 3) + ((lane >> 4) & 1) * 4;
+        const int WR_ = BM / 32, WT_ = MM_THREADS / 32 / WR_;   // 2, 2
+        const int rg_ = warp % WR_, tg_ = warp / WR_;            // 2 row groups? warps: rg = warp/2? as routed: rg = warp%WR
+        const int sw4 = (q & 1) << 2;
+        const __half* arow = sw + (rg_ * 32 + (q >> 1) * 16 + rl) * MM_LD;
+        const __half* bcol = sx + ((q & 1) * 8 * TT + (rl ^ sw4)) * MM_LD;
+        float acc[2][TT][8];
+#pragma unroll
+        for (int a = 0; a < 2; ++a)
+#pragma unroll
+            for (int b = 0; b < TT; ++b)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[a][b][j] = 0.f;
+        for (int k0 = 0; k0 < ncols; k0 += MM_KC) {
+            const int kc = min(MM_KC, ncols - k0);
+            sload(k0, kc, sw, sx);
+            __syncthreads();
+#pragma unroll
+            for (int i2 = 0; i2 < MM_KC / 16; ++i2) {
+                const int kk = i2 * 16;
+                if (kk >= kc) break;
+                uint4 a[2][2], b2[TT][2];
+#pragma unroll
+                for (int r = 0; r < 2; ++r)
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) a[r][h] = *reinterpret_cast<const uint4*>(arow + r * 8 * MM_LD + kk + h * 8);
+#pragma unroll
+                for (int t = 0; t < TT; ++t)
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) b2[t][h] = *reinterpret_cast<const uint4*>(bcol + t * 8 * MM_LD + kk + h * 8);
+#pragma unroll
+                for (int k4 = 0; k4 < 4; ++k4)
+#pragma unroll
+                    for (int r = 0; r < 2; ++r)
+#pragma unroll
+                        for (int t = 0; t < TT; ++t) {
+                            const uint4& A = a[r][k4 >> 1];
+                            const uint4& B = b2[t][k4 >> 1];
+                            mma_884(acc[r][t], k4 & 1 ? A.z : A.x, k4 & 1 ? A.w : A.y, k4 & 1 ? B.z : B.x, k4 & 1 ? B.w : B.y);
+                        }
+            }
+            __syncthreads();
+        }
+        // epilogue as the routed path's (sm_75): staging in so = smem (token-major), then out[tok][row]
+        float* so = reinterpret_cast<float*>(smem);
+        constexpr int SLD = MM_SLD<BM>;
+        const int r0p = (lane & 1) + ((lane >> 4) & 1) * 4, cb = lane & 2;
+        float* sob = so + ((q & 1) * 8 * TT) * SLD + rg_ * 32 + (q >> 1) * 16;
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+#pragma unroll
+            for (int t = 0; t < TT; ++t)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int row = r * 8 + r0p + ((j >> 1) & 1) * 2;
+                    const int tok = (q & 1) * 8 * TT + t * 8 + ((cb + (j & 1) + ((j >> 2) & 1) * 4) ^ sw4);
+                    sob[tok * SLD + row] = acc[r][t][j];
+                }
+        __syncthreads();
+        for (int e = threadIdx.x; e < 16 * BM; e += MM_THREADS) {
+            const int tok = t0 + e / BM, r = e % BM, row = row0s + r;
+            if (tok < scsh.ntok && row < nrows) scsh.out[(size_t) tok * nrows + row] = so[(e / BM) * SLD + r];
+        }
+        return;
+    }
+    const int ji = blockIdx.y;
+    if (ji >= nj) return;   // (y == nj is the shared row: handled above)
     load_bigjob(jb, jobs + ji);
     const int n = jb.n, nt = (n + 15) / 16, warp = threadIdx.x >> 5, row0 = blockIdx.x * BM;
     const int rg = warp % WR, tg = warp / WR;

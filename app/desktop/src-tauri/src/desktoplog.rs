@@ -19,7 +19,7 @@
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -115,7 +115,7 @@ impl Ring {
 /// This run's log file, shared by the shell and the threads that copy the children's output.
 #[derive(Clone)]
 pub struct Log {
-    file: Arc<Mutex<Option<BufWriter<std::fs::File>>>>,
+    file: Arc<Mutex<Option<std::fs::File>>>,
     pub path: Option<PathBuf>,
 }
 
@@ -126,7 +126,7 @@ impl Log {
         prune(&dir, "desktop-", true);
         prune(&dir, "desktop-crash-", false);
         let path = dir.join(format!("desktop-{}.log", stamp(SystemTime::now())));
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok().map(BufWriter::new);
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
         let log = Log { file: Arc::new(Mutex::new(file)), path: Some(path) };
         log.line("shell", &format!("Strata desktop {} starting (pid {})", env!("CARGO_PKG_VERSION"), std::process::id()));
         log
@@ -136,7 +136,6 @@ impl Log {
         if let Ok(mut guard) = self.file.lock() {
             if let Some(f) = guard.as_mut() {
                 let _ = writeln!(f, "[{who}] {text}");
-                let _ = f.flush();
             }
         }
     }
@@ -148,20 +147,8 @@ pub fn say(log: &Log, text: &str) {
     log.line("shell", text);
 }
 
-/// Copy a child's output line by line: to our own stdout/stderr (as before), to the log file, and optionally into the ring.
-pub fn tee<R: Read + Send + 'static>(reader: R, who: &'static str, to_stderr: bool, ring: Option<Ring>, log: Log) {
-    tee_with_wake(reader, who, to_stderr, ring, log, None);
-}
-
-/// Like `tee`, optionally waking `on_first_line` as soon as the child prints its first line.
-pub fn tee_with_wake<R: Read + Send + 'static>(
-    reader: R,
-    who: &'static str,
-    to_stderr: bool,
-    ring: Option<Ring>,
-    log: Log,
-    mut on_first_line: Option<std::sync::mpsc::SyncSender<()>>,
-) {
+/// Copy a child's output line by line: to our own stdout/stderr (as before), to the log file, and into the ring.
+pub fn tee<R: Read + Send + 'static>(reader: R, who: &'static str, to_stderr: bool, ring: Ring, log: Log) {
     std::thread::spawn(move || {
         let mut r = BufReader::new(reader);
         let mut buf = Vec::new();
@@ -177,13 +164,8 @@ pub fn tee_with_wake<R: Read + Send + 'static>(
                     } else {
                         println!("{text}");
                     }
-                    if let Some(ref ring) = ring {
-                        ring.push(text.to_string());
-                    }
+                    ring.push(text.to_string());
                     log.line(who, text);
-                    if let Some(tx) = on_first_line.take() {
-                        let _ = tx.try_send(());
-                    }
                 }
             }
         }

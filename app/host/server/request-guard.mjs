@@ -16,12 +16,10 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 const LOOPBACK_NAME = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i;
-const DOCKER_HOST = /^(?:host\.docker\.internal|gateway\.docker\.internal|[a-z0-9-]+\.docker\.internal)$/i;
 export const TOKEN_HEADER = 'x-strata-token';
 const DEV_PORTS = [5199];
 
 export const isLoopbackName = name => LOOPBACK_NAME.test(String(name ?? ''));
-export const isDockerHostName = name => DOCKER_HOST.test(String(name ?? ''));
 export const isLoopbackBind = bind => ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(String(bind ?? '').toLowerCase()) || /^127(\.\d{1,3}){3}$/.test(String(bind ?? ''));
 
 function sameToken(given, token) {
@@ -35,10 +33,9 @@ function hostName(hostHeader) {
 }
 
 /** `env`: process.env. `port`: the port the host listens on. `bind`: the address it listens on. */
-export function createRequestGuard({ port, bind, env = process.env, token = randomBytes(32).toString('hex'), allowV1Auth = () => false } = {}) {
+export function createRequestGuard({ port, bind, env = process.env, token = randomBytes(32).toString('hex') } = {}) {
   const packaged = env.STRATA_PACKAGED === '1';
   const loopbackOnly = isLoopbackBind(bind);
-  const allowDockerHost = env.STRATA_ALLOW_DOCKER_HOST === '1';
   const allowedHosts = new Set(String(env.STRATA_ALLOWED_HOSTS ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
   const devOrigins = new Set();
   if (!packaged) {
@@ -46,12 +43,11 @@ export function createRequestGuard({ port, bind, env = process.env, token = rand
     for (const o of String(env.STRATA_DEV_ORIGINS ?? '').split(',').map(s => s.trim()).filter(Boolean)) devOrigins.add(o);
   }
 
-  function hostRefusal(req, path = '') {
+  function hostRefusal(req) {
     const host = req.headers?.host;
     if (!loopbackOnly || host === undefined) return null;
     const name = hostName(host);
     if (name && (isLoopbackName(name) || allowedHosts.has(name))) return null;
-    if (path.startsWith('/v1/') && ((allowDockerHost && isDockerHostName(name)) || allowV1Auth(req))) return null;
     return { status: 403, message: 'Open the local Strata app to use host controls.', code: 'bad-host' };
   }
 
@@ -94,7 +90,7 @@ export function createRequestGuard({ port, bind, env = process.env, token = rand
     token,
     /** null when the request may go on, else { status, message, code }. Run before routing, for every method including OPTIONS. */
     refusal(req, path, method) {
-      const host = hostRefusal(req, path);
+      const host = hostRefusal(req);
       if (host) return host;
       if (path.startsWith('/api/')) return apiRefusal(req, method);
       return null;

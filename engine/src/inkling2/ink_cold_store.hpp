@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2023-2026 The ggml authors
 // Copyright (c) 2026 Harin Mani Karri
 // Copyright (c) 2026 Strata Contributors
 //

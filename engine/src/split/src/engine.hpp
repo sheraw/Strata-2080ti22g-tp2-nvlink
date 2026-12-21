@@ -118,6 +118,7 @@ public:
     // segment into a host ring per lane that the drafter takes at its first round
     void df2_attach(df2::Bridge& br);
     bool df2_on() const { return df2_ != nullptr; }
+    bool mtp_on() const { return mtp_ != nullptr; }   // a draft layer is attached (sfnx --draft none: neither this nor DFlash2)
     struct Df2Req {
         int lane = 0, row0 = 0, used = 1, pos0 = 0, anchor = 0;   // rows row0 .. row0 + used - 1 of the last window were kept, the first at position pos0
         int tokens[df2::kDrafts] = {};

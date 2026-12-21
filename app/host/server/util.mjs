@@ -124,7 +124,6 @@ export class EventHub {
     res.write(': connected\n\n');
     this.#clients.add(res);
     const ping = setInterval(() => { if (!res.writableNeedDrain) res.write(': ping\n\n'); }, 15000);
-    ping.unref?.();
     res.on('close', () => {
       clearInterval(ping);
       this.#clients.delete(res);
@@ -132,7 +131,6 @@ export class EventHub {
   }
 
   send(event, payload) {
-    if (!this.#clients.size) return;
     const frame = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
     for (const res of this.#clients) {
       try {

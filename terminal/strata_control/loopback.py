@@ -7,8 +7,6 @@ Everything that talks to a local server uses `urlopen` below; any other address 
 
 from __future__ import annotations
 
-import http.client
-import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
@@ -26,11 +24,5 @@ def is_loopback(url: str) -> bool:
 def urlopen(request, timeout: float | None = None):
     url = request if isinstance(request, str) else request.full_url
     if is_loopback(url):
-        try:
-            return _OPENER.open(request, timeout=timeout)
-        except http.client.HTTPException as exc:
-            # What answered is not an HTTP server (R2: while an engine restarts and nothing listens, a connect to a port in the
-            # ephemeral range can connect the socket to ITSELF on Windows and read its own request back as BadStatusLine
-            # 'GET /health HTTP/1.1'). That is "not ready yet", the same as a refused connection, never a crash.
-            raise urllib.error.URLError(f"{type(exc).__name__}: {exc}") from None
+        return _OPENER.open(request, timeout=timeout)
     return urllib.request.urlopen(request, timeout=timeout)

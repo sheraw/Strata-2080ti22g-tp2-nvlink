@@ -125,5 +125,11 @@ node_modules/
 /terminal/.venv-build/
 /.venv-build/
 
-# scratch folder of local audit scripts (never committed)
-_tmp_audit/
+# Local launch pidfiles & root benchmark configs
+/.strata-*.pid
+/bench_*.json
+
+# Local model artifacts, profiler captures and build products (this rig's TP2 workspace)
+/diagnostics/
+/dflash2
+/vision/

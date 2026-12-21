@@ -14,7 +14,7 @@
 //    through the page table of KvPages.
 //  - the output is the card's partial (acc, max, sum) per head for k_pf_attn_merge (natural-log max), not the normalised attention.
 //  - q is the split's qg rows (query then gate, 2 * HD floats a head).
-#if !FNX_HIP && FNX_ARCH >= 80
+#if !FNX_HIP && FNX_ARCH >= 75
 namespace {
 
 constexpr int AI_CH = 32;          // cells a chunk
@@ -23,15 +23,41 @@ constexpr int AI_G = ATT_QPK;      // query heads of a KV head
 static_assert(HD == 256 && AI_G <= 16 && KV8_GROUP == 32, "k_pf_attn_i8: four 64-dimension warps, two 32-value scale groups each");
 
 __device__ __forceinline__ void ai_imma(int* c, const uint32_t* a, const uint32_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    asm volatile(
+        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%4}, {%5}, {%0,%1};\n"
+        : "+r"(c[0]), "+r"(c[1])
+        : "r"(a[0]), "r"(b[0]), "r"(a[2]), "r"(b[1]));
+    asm volatile(
+        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%4}, {%5}, {%0,%1};\n"
+        : "+r"(c[2]), "+r"(c[3])
+        : "r"(a[1]), "r"(b[0]), "r"(a[3]), "r"(b[1]));
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
 }
 // the low part's product: unsigned A (0..255), signed B
 __device__ __forceinline__ void ai_imma_us(int* c, const uint32_t* a, const uint32_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    asm volatile(
+        "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+        "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%4}, {%5}, {%0,%1};\n"
+        : "+r"(c[0]), "+r"(c[1])
+        : "r"(a[0]), "r"(b[0]), "r"(a[2]), "r"(b[1]));
+    asm volatile(
+        "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+        "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%4}, {%5}, {%0,%1};\n"
+        : "+r"(c[2]), "+r"(c[3])
+        : "r"(a[1]), "r"(b[0]), "r"(a[3]), "r"(b[1]));
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
 }
 // x (|x| <= 127) as X = rint(x * 65536) = h * 65536 + l * 256 + m exactly: h, l signed bytes, m an unsigned one
 __device__ __forceinline__ void ai_split3(float x, int& h, int& l, int& m) {
@@ -58,11 +84,24 @@ __device__ __forceinline__ int ai_swz(int cell, int byte) {   // byte offset of 
     return cell * 64 + ((((byte >> 4) ^ (cell >> 1)) & 3) << 4) + (byte & 15);
 }
 __device__ __forceinline__ void ai_cp16(void* smem, const void* gmem, bool valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    uint4* dst = reinterpret_cast<uint4*>(smem);
+    *dst = valid ? *reinterpret_cast<const uint4*>(gmem) : make_uint4(0, 0, 0, 0);
+#else
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+#endif
 }
-__device__ __forceinline__ void ai_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void ai_wait1() { asm volatile("cp.async.wait_group 1;\n" ::); }
+__device__ __forceinline__ void ai_commit() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void ai_wait1() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 1;\n" ::);
+#endif
+}
 
 struct AiSmem {
     int8_t kv[4][2][AI_CH][64];     // warp, K/V, cell, the warp's 64 dimensions in 16-byte pieces XOR-swizzled by the cell
@@ -162,6 +201,31 @@ __global__ void __launch_bounds__(AI_THREADS, 3) k_pf_attn_i8(const float* __res
         S.sc[warp][kv][lane][0] = rb >= 0 ? __half2float(sc[rs + warp * 2]) : 0.0f;
         S.sc[warp][kv][lane][1] = rb >= 0 ? __half2float(sc[rs + warp * 2 + 1]) : 0.0f;
     };
+    // Software prefetch buffer for sm_75 (no cp.async): loads next K chunk into registers during Softmax + PV
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    auto load_reg = [&](long long rb, long long rs, int kv, uint4 (&r)[4], float (&sc_r)[2]) {
+        const int8_t* pool = kv == 0 ? kb : vb;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int idx = lane + 32 * j, cell = idx >> 2, pc = idx & 3;
+            const long long rr = __shfl_sync(0xffffffffu, rb, cell);
+            const size_t off = rr >= 0 ? (size_t) rr + dim0 + pc * 16 : 0;
+            r[j] = rr >= 0 ? *reinterpret_cast<const uint4*>(pool + off) : make_uint4(0, 0, 0, 0);
+        }
+        const __half* sc = kv == 0 ? kc : vc;
+        sc_r[0] = rb >= 0 ? __half2float(sc[rs + warp * 2]) : 0.0f;
+        sc_r[1] = rb >= 0 ? __half2float(sc[rs + warp * 2 + 1]) : 0.0f;
+    };
+    auto store_reg = [&](int kv, const uint4 (&r)[4], const float (&sc_r)[2]) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int idx = lane + 32 * j, cell = idx >> 2, pc = idx & 3;
+            *reinterpret_cast<uint4*>(&S.kv[warp][kv][0][0] + ai_swz(cell, pc * 16)) = r[j];
+        }
+        S.sc[warp][kv][lane][0] = sc_r[0];
+        S.sc[warp][kv][lane][1] = sc_r[1];
+    };
+#endif
     long long rb_nxt, rs_nxt;
     rows_of(cell_of(lane), rb_nxt, rs_nxt);   // chunk 0
     issue(rb_nxt, rs_nxt, 0);
@@ -213,8 +277,14 @@ __global__ void __launch_bounds__(AI_THREADS, 3) k_pf_attn_i8(const float* __res
             }
         }
         __syncwarp();   // every lane has read K(ci) and its scales
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+        uint4 pref_r[4];
+        float pref_sc[2];
+        if (more) load_reg(rb_nxt, rs_nxt, 0, pref_r, pref_sc);
+#else
         if (more) issue(rb_nxt, rs_nxt, 0);
         ai_commit();
+#endif
         __syncthreads();
         // online softmax over the four warps' sums (fixed order): rows 0..11, 8 threads a row
         if (t < AI_G * 8) {
@@ -300,8 +370,15 @@ __global__ void __launch_bounds__(AI_THREADS, 3) k_pf_attn_i8(const float* __res
                 ai_tr4x4(hi[0], hi[1], hi[2], hi[3], &bv[kh][4]);
             }
             __syncwarp();   // every lane has read V(ci) and its scales
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+            if (more) {
+                store_reg(0, pref_r, pref_sc);
+                issue(rb_nxt, rs_nxt, 1);
+            }
+#else
             if (more) issue(rb_nxt, rs_nxt, 1);
             ai_commit();
+#endif
             const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
             const int gsel = tig >> 1;   // this lane's output columns 2 tig, 2 tig + 1 are dimensions of group tig / 2
 #pragma unroll

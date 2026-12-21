@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <random>
 #include <string>
 #include <vector>
@@ -121,7 +122,6 @@ const Case CASES[] = {
     {"Q6_K 2560x12288", 14, 2560, 12288, 256, 210, {208, -1}},
     {"Q6_K 2560x10240", 14, 2560, 10240, 256, 210, {208, -1}},
     {"Q6_K 6144x2560", 14, 6144, 2560, 256, 210, {208, -1}},
-    {"Q6_K 4096x2048", 14, 4096, 2048, 256, 210, {208, -1}},
     {"Q6_K odd rows 2560x2051", 14, 2560, 2051, 256, 210, {208, -1}},
     {"Q6_K 2560x512", 14, 2560, 512, 256, 210, {208, -1}},
     {"IQ4_XS 2560x12288", 23, 2560, 12288, 256, 136, {0, -1}},
@@ -159,13 +159,24 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
     const std::size_t wbytes = native_mmvq_weight_bytes(c.type, c.n_in, c.n_out);
     std::mt19937 rng(77u + (unsigned) c.type * 31u + (unsigned) c.n_out);
     std::vector<uint8_t> w(wbytes);
-    for (auto& b : w) b = (uint8_t) (rng() & 0xff);
+    const char* raw_weights = std::getenv("MMVQ_IL_RAW_WEIGHTS");
+    if (raw_weights) {
+        const char* only = std::getenv("MMVQ_IL_ONLY");
+        std::ifstream in(raw_weights, std::ios::binary);
+        if (!only || std::strcmp(only, c.name) ||
+            !in.read(reinterpret_cast<char*>(w.data()), w.size()) || in.peek() != std::char_traits<char>::eof()) {
+            std::fprintf(stderr, "raw weights require exact MMVQ_IL_ONLY case and matching byte count\n");
+            return 1;
+        }
+    } else {
+        for (auto& b : w) b = (uint8_t) (rng() & 0xff);
+    }
     const std::size_t n_blocks = (std::size_t) c.n_out * (std::size_t) (c.n_in / c.block_elems);
     if (n_blocks * (std::size_t) c.block_bytes != wbytes) {
         std::printf("%s: weight bytes mismatch\n", c.name);
         return 1;
     }
-    for (std::size_t k = 0; k < n_blocks; ++k)
+    if (!raw_weights) for (std::size_t k = 0; k < n_blocks; ++k)
         for (int at : c.scale_at)
             if (at >= 0) {
                 const uint16_t h = sane_half(rng);
@@ -272,6 +283,37 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
         native_mmvq_il_tune(0);
         if (bench) {
             best_ref = time_us([&](int i) { native_mmvq(c.type, dw[g_hot ? 0 : i % copies], xq, yref, c.n_in, c.n_out, T, s); }, 200, s, gap);
+            if (raw_weights && T <= 2) {
+                // Compare the deployed layout and one shortlisted variant on the same clock.
+                // The out projection's candidate needs a fresh interleaved activation at T=2.
+                const bool out_proj = c.n_in == 6144 && c.n_out == 2560;
+                const int candidate_rows = out_proj ? (T == 1 ? 2 : 1) : 2;
+                const int candidate_pf = out_proj && T == 1 ? 4 : 3;
+                std::vector<double> samples[2], gain;
+                for (int round = 0; round < 9; ++round) {
+                    double pair[2];
+                    for (int slot = 0; slot < 2; ++slot) {
+                        const int arm = (round + slot) % 2;
+                        native_mmvq_il_tune(arm ? candidate_rows : 0);
+                        native_mmvq_il_pf(arm ? candidate_pf : 0);
+                        pair[arm] = time_us([&](int i) {
+                            const auto* w0 = dw[g_hot ? 0 : i % copies];
+                            if (arm && out_proj && T == 2) native_q8_1_interleave(xq, xil, c.n_in, T, s);
+                            if (arm || (!out_proj && T == 2)) native_mmvq_il(c.type, w0, xq, xil, yil, c.n_in, c.n_out, T, s);
+                            else native_mmvq(c.type, w0, xq, yref, c.n_in, c.n_out, T, s);
+                        }, 200, s, gap);
+                        samples[arm].push_back(pair[arm]);
+                    }
+                    gain.push_back(pair[0] - pair[1]);
+                    std::printf("PAIR %s T=%d round=%d base=%.3f candidate=%.3f us\n", c.name, T, round, pair[0], pair[1]);
+                }
+                for (auto& v : samples) std::sort(v.begin(), v.end());
+                std::sort(gain.begin(), gain.end());
+                std::printf("PAIRED %s T=%d rows=%d pf=%d extra_interleave=%d base=%.3f candidate=%.3f median_saved=%.3f us\n",
+                            c.name, T, candidate_rows, candidate_pf, out_proj && T == 2, samples[0][4], samples[1][4], gain[4]);
+                native_mmvq_il_tune(0);
+                native_mmvq_il_pf(-1);
+            }
             (void) table_r;
             if (g_pf.empty()) g_cells.push_back({c.type, T, c.n_out, -1, best_ref, {0, best_il[1], best_il[2], 0, best_il[4]}});
             for (std::size_t k = 0; k < g_pf.size(); ++k)

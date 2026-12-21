@@ -80,10 +80,17 @@ constexpr bool all_sound() {
     return true;
 }
 }  // namespace split_check
+#if !FNX_Q4LITE
+// Flash-Next's written-out splits (48 value heads, 640 FF blocks): the reference the rule above was derived from.
 static_assert(split_check::matches(split_check::K3, split_check::V3, split_check::F3), "the split rule moves three cards' split");
 static_assert(split_check::matches(split_check::K2, split_check::V2, split_check::F2), "the split rule moves two cards' split");
-static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
 static_assert(ncard_ok(2) && ncard_ok(3) && ncard_ok(4) && ncard_ok(6) && ncard_ok(8) && !ncard_ok(5) && !ncard_ok(7) && !ncard_ok(9),
               "the supported counts are 2, 3, 4, 6 and 8 (the Makefile's list)");
+#else
+// Qwen4-35B-A3B: 16 query heads, 32 value heads, FF 512 (16 blocks).  A count must divide both head lists, so 2, 4 and 8 work and 3, 6 do not.
+static_assert(ncard_ok(2) && ncard_ok(4) && ncard_ok(8) && !ncard_ok(3) && !ncard_ok(6),
+              "the q4_lite split supports 2, 4 and 8 cards (16 query and 32 value heads)");
+#endif
+static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
 
 }  // namespace fnx

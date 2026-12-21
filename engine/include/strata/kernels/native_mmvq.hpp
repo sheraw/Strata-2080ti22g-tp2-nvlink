@@ -81,6 +81,8 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
+// Tests/bench: force SM75 T=1 Q6_K 6144x2560 MLP candidate (1), baseline (0), or environment (negative).
+void native_q6_mmvq_mlp_tune(int enable);
 
 void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream);
@@ -175,6 +177,10 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out);
 // warp takes 1, 2 or 4 rows and reads the columns from the interleaved copy; native_mmvq (x_q8_1) when not supported.
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream);
+// Opt-in CUDA sm75 Q6_K narrow-window projection selection. x_il must be ready for T=2.
+bool sm75_q6_projection_on(int type, int n_in, int n_out, int ncols);
+void sm75_q6_projection(const void* weights, const void* xq, const void* x_il, float* y,
+                        int n_in, int n_out, int ncols, void* stream);
 // The table's rows a warp (0, 1, 2, 4; 0 = native_mmvq's kernels) for a card of compute capability `cc` (major * 10 + minor).
 // Per-architecture tables plus STRATA_MMVQ_IL_ROWS; see native_mmvq.cu and docs/MMVQ_IL_TABLE.md.
 int native_mmvq_il_rows_for(int cc, int ggml_type, int ncols, int n_out);

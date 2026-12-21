@@ -92,15 +92,11 @@ const KqDown& kqdown_info() {
     static KqDown per[32];
     static bool done[32] = {};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
-        (void) cudaGetLastError();
-        static const KqDown unavailable{};
-        return unavailable;
-    }
+    cudaGetDevice(&dev);
     std::lock_guard<std::mutex> lk(mu);
-    KqDown& k = per[dev];
-    if (done[dev]) return k;
-    done[dev] = true;
+    KqDown& k = per[dev & 31];
+    if (done[dev & 31]) return k;
+    done[dev & 31] = true;
     const DevInfo& d = dev_info();
     int o5 = 1 << 20, o6 = 1 << 20;
     // (Turing, TUNE-0216: only the 128-row instances exist there, launch_ww's t75_ww takes them for every K-quant launch)

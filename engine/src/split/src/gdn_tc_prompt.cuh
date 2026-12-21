@@ -9,13 +9,13 @@
 // that a card with 24 heads fills its SMs.  Tolerances: the harness of Strata holds this scan within 1e-4 of the fp32 chunk kernel.
 #pragma once
 // compiled in the part that holds gdn_prompt() only (kernels.cu is built in nine parts)
-#if FNX_KPART == 4 && !FNX_HIP && FNX_ARCH >= 80
+#if FNX_KPART == 4 && !FNX_HIP && FNX_ARCH >= 75
 #define FNX_GDN_TC_ON 1
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 #define STRATA_GDN_TC_SM80 1
 #define STRATA_GDN_CP_ASYNC 1
 #else
-#define STRATA_GDN_TC_SM80 0   // device code for older cards: the wrappers trap (the scan never launches there)
+#define STRATA_GDN_TC_SM80 0   // sm_75 (Turing): uses m16n8k8 x 2 + synchronous uint4/float4 staging
 #define STRATA_GDN_CP_ASYNC 0
 #endif
 
@@ -60,6 +60,10 @@ template <bool NORM>
 constexpr size_t kTcScanSmem = 2 * (4 * GCH * GTC_KP * 2 + GCH * GTC_VP * 4 + (NORM ? GCH * GTC_VP * 4 : 0) +
                                     4 * GCH * GTC_PP * 2 + GCH * 16 + (NORM ? GCH * GTC_CW * 4 : 0)) + 16;
 static_assert(kTcScanSmem<false> == 124944 && kTcScanSmem<true> == 160784, "gdn_tc.cuh: the shared-memory plan");
+// Single-buffer plan for Turing sm_75 (64 KiB opt-in limit): 62,480 B without norm, 63,504 B with fused norm (<= 65,536 B!)
+constexpr size_t kTcScanSmem75 = (4 * GCH * GTC_KP * 2 + GCH * 16) + GCH * GTC_VP * 4 + 4 * GCH * GTC_PP * 2 + 16;
+constexpr size_t kTcScanSmem75Norm = kTcScanSmem75 + GTC_CW * GCH * 4;
+static_assert(kTcScanSmem75 == 62480 && kTcScanSmem75Norm == 63504, "gdn_tc_prompt.cuh: the sm_75 single-buffer plan");
 // SPLIT (the 99-KB cards: sm_86 / sm_89 / sm_120): only k / q hi / lo and the token scalars stay double-buffered; v, T and P
 // (one buffer) are staged for the next chunk after this chunk's last read of them, so that load overlaps the state update:
 // 97,808 B against the 101,376 B opt-in of those cards (the full plan needs 124,944)
@@ -142,7 +146,7 @@ __device__ __forceinline__ int gtc_scale_exp(float m) {
 //   ldmatrix m8n8.x4.b16: lanes 8m..8m+7 give the row addresses of matrix m; a lane gets (row gid, cols 2tig, 2tig+1)
 //                 of each matrix (the lower column in the low half), or with .trans (rows 2tig, 2tig+1; col gid)
 __device__ __forceinline__ void gtc_ldsm_x4(uint32_t (&r)[4], const void* smem) {
-#if STRATA_GDN_TC_SM80
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"((unsigned) __cvta_generic_to_shared(smem)));
@@ -151,7 +155,7 @@ __device__ __forceinline__ void gtc_ldsm_x4(uint32_t (&r)[4], const void* smem) 
 #endif
 }
 __device__ __forceinline__ void gtc_ldsm_x4_trans(uint32_t (&r)[4], const void* smem) {
-#if STRATA_GDN_TC_SM80
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"((unsigned) __cvta_generic_to_shared(smem)));
@@ -164,6 +168,11 @@ __device__ __forceinline__ void gtc_mma_f16(float (&c)[4], const uint32_t (&a)[4
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[2]), "r"(a[3]), "r"(b1));
 #else
     (void) c; (void) a; (void) b0; (void) b1; __trap();
 #endif
@@ -472,38 +481,37 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
 // 8 warps, 2 a sub-partition, may have 255).
 // NORM (step 5: the output norm fused, the FP16 output written here) is not implemented yet; oc_out takes the FP32
 // output as gdn_chunk_scan_kernel writes it.
-template <bool NORM, bool SPLIT = false, int NP = 3, int NTL = 1>
-__global__ void __launch_bounds__(GTC_CW * 32, 1)
+template <bool NORM, bool SPLIT = false, int NP = 3, int NTL = 1, bool SINGLE_BUF = false>
+__global__ void __launch_bounds__(GTC_CW * 32 / NTL, 1)
 gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const uint16_t* __restrict__ tig_,
                    const float* __restrict__ teg, const float4* __restrict__ scg, const uint16_t* __restrict__ kqg,
                    const uint16_t* __restrict__ pig, float* __restrict__ oc_out, int64_t t0, int nch, int64_t T,
                    const int* __restrict__ vmap, int nk, int nv, int chs,
                    const float* __restrict__ zg = nullptr, const float* __restrict__ gamma = nullptr, float eps = 0.0f,
                    uint16_t* __restrict__ y16 = nullptr, int64_t ld16 = 0) {
-    // NORM (SPLIT only): the output norm of gdn_out_norm_kernel fused: the scan writes the FP16 y16 = o rsqrt(mean(o^2) + eps) gamma
-    // sigmoid(z) itself (the sums of squares across the block's 8 warps through shared memory), and not the FP32 o: one pass less
-    // over the 24 KB-a-token output.  Another summation order than the kernel's 4 partials (not bitwise).
-    static_assert(!NORM || SPLIT, "gdn_tc_scan_kernel: the fused output norm is implemented for the split plan");
+    // NORM (SPLIT or SINGLE_BUF): the output norm of gdn_out_norm_kernel fused into the scan writeout.
+    static_assert(!NORM || SPLIT || SINGLE_BUF, "gdn_tc_scan_kernel: the fused output norm requires single-buffered v/T/P");
     // NTL value tiles a head (a launch of HV x NTL blocks of GTC_CW / NTL warps): block (vh, tile) owns the state columns
     // [tile GTS / NTL, (tile + 1) GTS / NTL), so a card with more than 48 SMs keeps more of them busy.  The k / q / T / P images are staged
     // by every tile of the head; v only for its columns.  The fused output norm needs the whole head in one block: NORM => NTL == 1.
     static_assert(!NORM || NTL == 1, "gdn_tc_scan_kernel: the fused output norm needs a whole head in a block");
     static_assert(GTC_CW % NTL == 0, "gdn_tc_scan_kernel: tiles of whole warps");
     constexpr int NT = (GTC_CW / NTL) * 32;
+    constexpr int NB = SINGLE_BUF ? 1 : 2;
     extern __shared__ __align__(16) unsigned char gtc_sm[];
-    uint16_t* kh = reinterpret_cast<uint16_t*>(gtc_sm);                 // [2][GCH][GTC_KP]  f16 of k x 2^8 (hi)
-    uint16_t* kl = kh + 2 * GCH * GTC_KP;                               // [2][GCH][GTC_KP]  what hi left out (lo)
-    uint16_t* qh = kl + 2 * GCH * GTC_KP;                               // q likewise
-    uint16_t* ql = qh + 2 * GCH * GTC_KP;
-    constexpr int NV = SPLIT ? 1 : 2;                                   // buffers of v, T and P
-    float* sv = reinterpret_cast<float*>(ql + 2 * GCH * GTC_KP);        // [NV][GCH][GTC_VP]  v
+    uint16_t* kh = reinterpret_cast<uint16_t*>(gtc_sm);                 // [NB][GCH][GTC_KP]  f16 of k x 2^8 (hi)
+    uint16_t* kl = kh + NB * GCH * GTC_KP;                               // [NB][GCH][GTC_KP]  what hi left out (lo)
+    uint16_t* qh = kl + NB * GCH * GTC_KP;                               // q likewise
+    uint16_t* ql = qh + NB * GCH * GTC_KP;
+    constexpr int NV = (SPLIT || SINGLE_BUF) ? 1 : 2;                    // buffers of v, T and P
+    float* sv = reinterpret_cast<float*>(ql + NB * GCH * GTC_KP);        // [NV][GCH][GTC_VP]  v
     uint16_t* th = reinterpret_cast<uint16_t*>(sv + NV * GCH * GTC_VP); // [NV][GCH][GTC_PP]  T x 2^et hi / lo
     uint16_t* tl = th + NV * GCH * GTC_PP;
     uint16_t* ph = tl + NV * GCH * GTC_PP;                              // [NV][GCH][GTC_PP]  P x 2^8 hi / lo
     uint16_t* pl = ph + NV * GCH * GTC_PP;
-    float4* sc = reinterpret_cast<float4*>(pl + NV * GCH * GTC_PP);     // [2][GCH]  (beta, exp(gamma), exp(gL - gamma), gamma)
-    float* ste = reinterpret_cast<float*>(sc + 2 * GCH);                // [2]  2^-et
-    float* rss = ste + 2;                                               // NORM: [GTC_CW][GCH]  partial sums of squares
+    float4* sc = reinterpret_cast<float4*>(pl + NV * GCH * GTC_PP);     // [NB][GCH]  (beta, exp(gamma), exp(gL - gamma), gamma)
+    float* ste = reinterpret_cast<float*>(sc + NB * GCH);                // [NB]  2^-et
+    float* rss = ste + NB;                                               // NORM: [GTC_CW][GCH]  partial sums of squares
     const int vh = blockIdx.x / NTL, qhd = vmap[vh] & 255, cb = (blockIdx.x % NTL) * (GTS / NTL);   // the tile's first column
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
     const size_t rs = (size_t) nv * GTS;   // the output's (and z's) row stride; the state is [local value head][key row][value column]
@@ -555,20 +563,21 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         const float* p = state + (size_t) vh * GTS * GTS + (size_t) (8 * j + 2 * tig) * GTS + ca + gid;
         s[j][0] = p[0]; s[j][1] = p[GTS]; s[j][2] = p[8]; s[j][3] = p[GTS + 8];
     }
-    stage(0, 0, 3);
+    if (!SINGLE_BUF) stage(0, 0, 3);
     const float out_scale = rsqrtf((float) GTS);
     for (int ch = 0; ch < nch; ++ch) {
-        const int b = ch & 1;
+        if constexpr (SINGLE_BUF) stage(ch, 0, 3);
+        const int b = SINGLE_BUF ? 0 : (ch & 1);
         const int64_t c_t0 = t0 + (int64_t) ch * GCH;
         const int n = (int) min((int64_t) GCH, T - c_t0);
         gdn_cp_wait_all();   // this thread's pieces of chunk ch
         __syncthreads();     // every thread's: chunk ch's buffer complete; every read of the other one done
-        if (ch + 1 < nch) stage(ch + 1, b ^ 1, SPLIT ? 1 : 3);
+        if (!SINGLE_BUF && ch + 1 < nch) stage(ch + 1, b ^ 1, SPLIT ? 1 : 3);
         const uint16_t* bkh = kh + b * GCH * GTC_KP;
         const uint16_t* bkl = kl + b * GCH * GTC_KP;
         const uint16_t* bqh = qh + b * GCH * GTC_KP;
         const uint16_t* bql = ql + b * GCH * GTC_KP;
-        const int bv = SPLIT ? 0 : b;
+        const int bv = (SPLIT || SINGLE_BUF) ? 0 : b;
         const uint16_t* bth = th + bv * GCH * GTC_PP;
         const uint16_t* btl = tl + bv * GCH * GTC_PP;
         const uint16_t* bph = ph + bv * GCH * GTC_PP;
@@ -634,12 +643,14 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         float zr[4][4] = {}, gm2[2] = {};
         if constexpr (NORM) {
             // the z values and gamma of this lane's elements are loaded now, so that their latency is spent in the barrier below
+            const size_t z_rs = y16 ? rs : (size_t) (2 * nk + 2 * nv) * GTS;
+            const size_t z_off = y16 ? 0 : (size_t) (2 * nk + nv) * GTS;
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt)
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     const int t = 8 * nt + 2 * tig + (q & 1);
-                    if (t < n) zr[nt][q] = zg[(c_t0 + t) * rs + (size_t) vh * GTS + c0 + gid + 8 * (q >> 1)];
+                    if (t < n) zr[nt][q] = zg[(c_t0 + t) * z_rs + z_off + (size_t) vh * GTS + c0 + gid + 8 * (q >> 1)];
                 }
             gm2[0] = gamma[c0 + gid]; gm2[1] = gamma[c0 + gid + 8];
             // this lane's two columns of each of its 8 tokens -> partial sums over the warp's 16 columns (the 8 gid lanes), 8 warps in rss
@@ -666,9 +677,11 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
                     if (t < n) oc_out[(c_t0 + t) * rs + (size_t) vh * GTS + ca + gid + 8 * (q >> 1)] = (ot[nt][q] * sOi) * out_scale;
                 }
         }
-        if (SPLIT) {   // v, T and P of this chunk are dead: every warp is past (d); the next chunk's land during (e)
+        if constexpr (SPLIT && !SINGLE_BUF) {   // v, T and P of this chunk are dead: every warp is past (d); the next chunk's land during (e)
             __syncthreads();
             if (ch + 1 < nch) stage(ch + 1, 0, 2);
+        } else if constexpr (NORM && SINGLE_BUF) {
+            __syncthreads();   // publish rss across all 8 warps before computing norm
         }
         if constexpr (NORM) {
 #pragma unroll
@@ -685,8 +698,13 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
                     for (int hc = 0; hc < 2; ++hc) {
                         const int col = c0 + gid + 8 * hc;
                         const float zz = zr[nt][e + 2 * hc];
+#if FNX_27B
+                        const float v = ot[nt][e + 2 * hc] * rn * gm2[hc] * zz / (1.0f + __expf(-zz));
+#else
                         const float v = ot[nt][e + 2 * hc] * rn * gm2[hc] * (1.0f / (1.0f + __expf(-zz)));
-                        y16[(c_t0 + t) * ld16 + (size_t) vh * GTS + col] = __half_as_ushort(__float2half_rn(v));
+#endif
+                        if (y16) y16[(c_t0 + t) * ld16 + (size_t) vh * GTS + col] = __half_as_ushort(__float2half_rn(v));
+                        else oc_out[(c_t0 + t) * rs + (size_t) vh * GTS + col] = v;
                     }
                 }
         }
@@ -708,6 +726,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         for (int j = 0; j < 16; ++j)
 #pragma unroll
             for (int q = 0; q < 4; ++q) s[j][q] *= sOi;
+        if constexpr (SINGLE_BUF) __syncthreads();
     }
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
@@ -719,28 +738,41 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
 
 // ---- the launcher: false when the scan cannot run here (the caller then takes k_gdn_ch_prep / k_gdn_ch_rec).  xc: the conv output rows
 // (q | k | v, row stride (2 nk + nv) HS), ab / dt / a: the gate inputs as for k_gdn_ch_prep, S: [nv][HS][HS], y32: [C][nv HS].
-template <int NTL>
+template <int NTL, bool SINGLE_BUF = false, bool NORM = false>
 inline void gtc_set_smem() {
-    cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, NTL>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+    cudaFuncSetAttribute(gdn_tc_scan_kernel<NORM, !SINGLE_BUF, 3, NTL, SINGLE_BUF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         (int) (SINGLE_BUF ? (NORM ? kTcScanSmem75Norm : kTcScanSmem75) : kTcScanSmemSplit));
 }
 inline bool gdn_tc_run(const float* xc, const float* ab, const float* dt, const float* a, float* S, float* y32, int nk, int nv,
-                       const int* vmap, int C, cudaStream_t s) {
-    int dev = 0, major = 0, sms = 0, smem = 0;
+                       const int* vmap, int C, cudaStream_t s,
+                       const float* qkvz = nullptr, const float* nw = nullptr, float eps = 0.0f, bool* norm_done = nullptr) {
+    if (norm_done) *norm_done = false;
+    int dev = 0, major = 0, minor = 0, sms = 0, smem = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
         cudaGetLastError();
         return false;
     }
-    if (major < 8 || (size_t) smem < kTcScanSmemSplit || nv <= 0 || nk <= 0) return false;
+    const int cc = major * 10 + minor;
+    const bool use_75 = cc < 80;
+    const bool fuse_norm = use_75 && qkvz != nullptr && nw != nullptr;
+    const size_t scan_smem = use_75 ? (fuse_norm ? kTcScanSmem75Norm : kTcScanSmem75) : kTcScanSmemSplit;
+    if (cc < 75 || (size_t) smem < scan_smem || nv <= 0 || nk <= 0) return false;
     const GtcScratch sc = gtc_scratch(nk, nv);
     if (sc.ti == nullptr) return false;
     // column tiles a head: the most of 1, 2, 4, 8 that keep nv x tiles blocks within one wave of the card's SMs
     int ntl = 1;
-    while (ntl < 8 && nv * ntl * 2 <= sms) ntl *= 2;
+    if (!fuse_norm) while (ntl < 8 && nv * ntl * 2 <= sms) ntl *= 2;
     static bool attrs[16] = {};
     if (dev >= 0 && dev < 16 && !attrs[dev]) {
-        gtc_set_smem<1>(); gtc_set_smem<2>(); gtc_set_smem<4>(); gtc_set_smem<8>();
+        if (use_75) {
+            gtc_set_smem<1, true, true>();
+            gtc_set_smem<1, true, false>(); gtc_set_smem<2, true, false>(); gtc_set_smem<4, true, false>(); gtc_set_smem<8, true, false>();
+        } else {
+            gtc_set_smem<1, false, false>(); gtc_set_smem<2, false, false>(); gtc_set_smem<4, false, false>(); gtc_set_smem<8, false, false>();
+        }
         cudaFuncSetAttribute(gdn_tc_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcPrepSmem);
         attrs[dev] = true;
     }
@@ -749,13 +781,26 @@ inline bool gdn_tc_run(const float* xc, const float* ab, const float* dt, const 
         const int nch = (std::min(GTC_GSB, C - t0) + GCH - 1) / GCH;
         gdn_tc_prep_kernel<<<dim3((unsigned) nch, (unsigned) nv), 256, kTcPrepSmem, s>>>(xc, ab, dt, a, vmap, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, nk, nv,
                                                                                          chs, t0, C);
-#define GTC_SCAN(NTLV) gdn_tc_scan_kernel<false, true, 3, NTLV><<<nv * NTLV, (GTC_CW / NTLV) * 32, kTcScanSmemSplit, s>>>(S, xc, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y32, t0, nch, C, vmap, nk, nv, chs)
-        if (ntl == 8) GTC_SCAN(8);
-        else if (ntl == 4) GTC_SCAN(4);
-        else if (ntl == 2) GTC_SCAN(2);
-        else GTC_SCAN(1);
+#define GTC_SCAN(NTLV, SB, NM) gdn_tc_scan_kernel<NM, !SB, 3, NTLV, SB><<<nv * NTLV, (GTC_CW / NTLV) * 32, scan_smem, s>>>(S, xc, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y32, t0, nch, C, vmap, nk, nv, chs, qkvz, nw, eps, nullptr, 0)
+        if (fuse_norm) {
+            GTC_SCAN(1, true, true);
+        } else if (use_75) {
+            if (ntl == 8) GTC_SCAN(8, true, false);
+            else if (ntl == 4) GTC_SCAN(4, true, false);
+            else if (ntl == 2) GTC_SCAN(2, true, false);
+            else GTC_SCAN(1, true, false);
+        } else {
+            if (ntl == 8) GTC_SCAN(8, false, false);
+            else if (ntl == 4) GTC_SCAN(4, false, false);
+            else if (ntl == 2) GTC_SCAN(2, false, false);
+            else GTC_SCAN(1, false, false);
+        }
 #undef GTC_SCAN
     }
-    return cudaGetLastError() == cudaSuccess;
+    if (cudaGetLastError() == cudaSuccess) {
+        if (norm_done && fuse_norm) *norm_done = true;
+        return true;
+    }
+    return false;
 }
-#endif   // FNX_KPART == 4 && !FNX_HIP && FNX_ARCH >= 80
+#endif   // FNX_KPART == 4 && !FNX_HIP && FNX_ARCH >= 75

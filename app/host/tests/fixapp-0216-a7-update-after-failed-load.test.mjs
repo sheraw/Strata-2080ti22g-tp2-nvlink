@@ -77,7 +77,9 @@ test('after a failed load, both update jobs (Engine row, Strata row) go on inste
     await f.native.refresh(true);
     const failed = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl' }).id);
     assert.equal(failed.state, 'error', 'the load failed');
-    assert.equal(f.native.state().instances.length, 0, '0.2.28: the failed instance is dropped at once, so the sidebar does not show the model as loaded (it stayed listed until the next load before)');
+    const listed = f.native.state().instances;
+    assert.equal(listed.length, 1, 'the failed instance stays listed');
+    assert.equal(listed[0].status, 'error');
     const engine = await finish(f.native, f.native.operation('update-engine', {}).id);
     assert.equal(engine.state, 'done', engine.error);
     assert.notEqual(engine.error, REFUSAL);
@@ -88,7 +90,7 @@ test('after a failed load, both update jobs (Engine row, Strata row) go on inste
   try {
     await g.native.refresh(true);
     await finish(g.native, g.native.operation('load', { model: 'ud_q4_k_xl' }).id);
-    assert.equal(g.native.state().instances.length, 0, 'dropped at once here too');
+    assert.equal(g.native.state().instances[0].status, 'error');
     const strata = await finish(g.native, g.native.operation('update-strata', {}).id);
     assert.notEqual(strata.error, REFUSAL, 'the Strata row is not refused either');
     assert.equal(g.native.state().instances.length, 0);

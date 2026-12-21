@@ -1,3 +1,180 @@
+# Qwen4-35B-A3B (2× RTX 2080 Ti NVLink): TP2 Full Tensor-Parallel Split (`IQ4_NL`) vs Layer Split Benchmark Report
+
+## Test Environment & Configuration
+
+- **Hardware**: 2× NVIDIA GeForce RTX 2080 Ti (22 GB each, 44 GB VRAM total), NVLink (`NV2`, ~50 GB/s bidirectional), kernel booted with `iommu=pt` (`identity` passthrough mode)
+- **Unified Conditions**: 1M context (`--max-context 1048576`), `int8` KV Cache, official `Q8_0` PLE (host RAM resident), `MTP v2` draft layer (`--spec 2`, `rt-lr288-v2`), `cache=0` (zero prefix/KV reuse), `256` tokens original generation per tier (`temperature=0`, `enable_thinking=False`)
+- **TP2 Full Tensor-Parallel Split (`strata-split-2`)**:
+  - Build flags: `-DSTRATA_SPLIT_MODEL=q4lite -DSTRATA_SPLIT_HOSTRING=OFF` (NVLink CUDA P2P direct copy; `ring_ce` / `hg_in` / `rg_in` / `arecv` all in VRAM)
+  - Kernel-level optimizations:
+    1. `QSA` active-block trimming (`active_pools` replacing fixed `max_ctx/4`) + dual-GPU split `QSA` selection (exchanging `cells` over NVLink)
+    2. `QSA` **32-row Q SMEM-resident + 16-page (768 keys) per-CTA** Tensor Core scorer (`47,872 B` SMEM, 0 spills, reducing global Q reads and `f32→f16` conversions by 16×)
+    3. `QSA scores` 16-bit (`uint16_t`) compression + `qsa_pf_rows = 512`
+    4. `k_idx_select` warp-coalesced memory access refactor (6× faster) + 2-pass 16-bit Radix Select
+    5. Turing `sm_75` native INT8 Tensor Core attention (`mma.sync.aligned.m8n8k16.s8` + `sm_75` register software prefetch pipeline, `FNX_PFX_ATTN_I8=1`) + skipping redundant D2D attention receive copy under P2P (`FNX_PFX_ATTN_DMA=0`)
+    6. **Turing `sm_75` Tensor Core GDN chunk scan + fused tail Norm** (`engine/src/split/src/gdn_tc_prompt.cuh`: `mma.sync.aligned.m16n8k8.f32.f16` replacing `m16n8k16`, single-buffered shared memory `63,504 B <= 64 KiB`, directly fusing `k_gdn_pf_norm_own`)
+    7. **Long-context Decode QSA full-SM parallel refactor** (`engine/src/split/src/qsa.cuh`: `k_idx_score_tc_dec` using Tensor Core across 8 pages for `T<=4`, `k_idx_sel_h1/pick1/h2/pick2/emit` driving all 68 SMs with 32 blocks/row and 8-warp private histograms, cutting 800K Decode QSA selection from `6.99 ms/step` down to `1.65 ms/step`)
+  - Launch script: `strata_qwen4-tp2-nvlink.sh`
+    - `QUANT=iq4nl` (default, `split-native-iq4nl-q8ple.gguf`): `FNX_EXPERT_RAM_GIB=3.0` (1,821 / 10,240 ≈ 18% cold experts in RAM, remaining in VRAM/Arena)
+- **Layer Split (`strata`)**:
+  - Setup: 20+20 layer split (GPU 0: layers 0–19, GPU 1: layers 20–39), `UD-IQ4_NL` trunk + `Q8_0` PLE
+  - Launch script: `strata_qwen4-1m.sh`
+
+---
+
+## Full-Range Benchmark Comparison (Same Rig, Same Scripts, Zero Cache Reuse)
+
+| Context Tier | Metric | Layer Split (`IQ4_NL`, 20+20) | **TP2 NVLink Final (`IQ4_NL`, Retested)** | Comparison |
+|---|---|---|---|---|
+| **Short Chat** (common tasks / long outputs) | Decode | ~129.7 tok/s | **186.4 – 237.0 tok/s** (TTFT 0.42 s) | **TP2 +44% to +83% faster** |
+| **32K** (31,147 tok) | Prefill | 2,953 tok/s (10.55 s) | **5,537 tok/s (5.62 s)** | **TP2 +87.5% faster** |
+| | Decode | 124.9 tok/s | **164.9 – 180.1 tok/s** | **TP2 +32% to +44% faster** |
+| **200K** (194,688 tok) | Prefill | 3,651 tok/s (53.33 s) | **5,549 tok/s (35.08 s)** | **TP2 +52.0% faster (saves 18.3 s)** |
+| | Decode | 115.4 tok/s | **171.6 tok/s** | **TP2 +48.7% faster** |
+| **500K** (486,618 tok) | Prefill | 3,418 tok/s (142.37 s) | **5,074 tok/s (95.90 s)** | **TP2 +48.4% faster (saves 46.5 s)** |
+| | Decode | 106.7 tok/s | **159.1 tok/s** | **TP2 +49.1% faster** |
+| **800K** (778,548 tok) | Prefill | 3,151 tok/s (247.05 s) | **4,663 tok/s (166.95 s)** | **TP2 +48.0% faster (saves 80.1 s!)** |
+| | Decode | 101.0 tok/s | **146.1 – 158.3 tok/s** | **TP2 +44.7% to +56.7% faster** |
+
+---
+
+## Optimization Progression (TP2 from Baseline to Final)
+
+| Stage | 32K Prefill | 200K Prefill | 500K Prefill | 800K Prefill | 800K Decode |
+|---|---|---|---|---|---|
+| 1. Initial HOSTRING (host RAM relay, no MTP) | 3,359 tok/s | 2,803 tok/s | 2,148 tok/s | 1,691 tok/s | — |
+| 2. Enabled MTP + NVLink Ring P2P | 3,741 tok/s | 3,169 tok/s | 2,341 tok/s | 1,821 tok/s | — |
+| 3. `IQ3_S` all-VRAM + all-exchange P2P + `PASS=4` | 4,010 tok/s | 3,391 tok/s | 2,482 tok/s | 1,919 tok/s | — |
+| 4. + QSA active-block trim + 2-card split + single-Q `score_tc` | 4,289 tok/s | 3,865 tok/s | 3,182 tok/s | 2,574 tok/s | — |
+| 5. + `sm_75` INT8 Tensor Core Attention + 2-pass Radix | 4,921 tok/s | 4,595 tok/s | 3,564 tok/s | 2,818 tok/s | — |
+| 6. + QSA 64-row × 48-key large-tile scorer | 4,921 tok/s | 4,731 tok/s | 3,728 tok/s | 2,982 tok/s | — |
+| 7. + `k_idx_select` warp-coalesced access + zero redundant D2D | 5,054 tok/s | 4,875 tok/s | 4,377 tok/s | 3,978 tok/s | 101.4 tok/s |
+| 8. + `QSA scores` 16-bit compression + `qsa_pf_rows=512` | 5,054 tok/s | 4,875 tok/s | 4,469 tok/s | 4,029 tok/s | 102.7 tok/s |
+| 9. + `sm_75` Tensor Core GDN chunk scan (`IQ4_NL`) | 5,300 tok/s | 5,044 tok/s | 4,512 tok/s | 4,096 tok/s | 97.1 tok/s |
+| 10. + Q-resident 16-page `QSA` scorer + fused `GDN TC` tail norm | **5,637 tok/s** | **5,580 tok/s** | 5,079 tok/s | 4,654 tok/s | 97.0 tok/s |
+| 11. **+ Long-context Decode QSA Tensor Core + full-SM parallel select (retested)** | **5,537 tok/s** | **5,549 tok/s** | **5,074 tok/s** | **4,663 tok/s** | **146.1–158.3 tok/s** |
+
+---
+
+## Final Summary
+
+After full retesting, **TP2 NVLink (`IQ4_NL`)** delivers consistently top-tier performance from 0 to 800K:
+- **Prefill**: 32K **5,537 tok/s (5.62 s)** / 200K **5,549 tok/s (35.08 s)** / 500K **5,074 tok/s (95.90 s)** / 800K **4,663 tok/s (166.95 s)**;
+- **Decode**: Short chat **186.4–237.0 tok/s (TTFT 0.42 s)** / 32K **180.1 tok/s** / 200K **171.6 tok/s** / 500K **159.1 tok/s** / 800K **146.1–158.3 tok/s**;
+- For daily use, simply run `strata_qwen4-tp2-nvlink.sh` (defaults to `IQ4_NL` + `rt-lr288-v2` + `1M ctx` + `Vision` + `MTP spec=2`).
+
+---
+
+## System Prerequisites: Enabling `turing_unlock.targets=all` and `iommu=pt`
+
+Peak compute throughput and NVLink direct P2P rely on two host kernel-level settings:
+
+### 1. Unlock Full-Speed FP16 Tensor Cores on RTX 2080 Ti ([nlzy/turing-unlock](https://github.com/nlzy/turing-unlock))
+
+Consumer Turing (TU102) caps FP16 Tensor Core (FP32 accumulate) throughput by default. Installing and enabling the `turing-unlock` kernel module restores full FP16 Tensor Core speed (official cuBLAS `M=N=K=2048` benchmark rises from `55.7` to `91.4 TFLOPS`; **note: power draw under heavy load increases significantly—evaluate cooling and PSU headroom at your own risk**).
+
+**Install the module (Debian/Ubuntu example, requires kernel headers and build toolchain):**
+
+```bash
+git clone https://github.com/nlzy/turing-unlock.git
+cd turing-unlock
+make install   # automatically detects distro, builds and installs DKMS package & firmware into initramfs
+```
+
+*(Does nothing by default unless explicitly targeted in the kernel command line; you can also target specific cards by `lspci -D` PCI address, e.g. `turing_unlock.targets=0000:21:00.0,0000:22:00.0`.)*
+
+### 2. Enable `iommu=pt` (Required for TP2 NVLink P2P)
+
+`strata-split-2` NVLink P2P direct writes verify that every GPU's IOMMU group is in `identity` (passthrough) mode. If the kernel defaults to `DMA-FQ` translation, P2P cannot be enabled and cross-GPU transfers fall back to slow host-memory relay (~6 GB/s) or trigger DMAR write faults.
+
+### 3. Add Both Options to GRUB Kernel Command Line (Ubuntu / Debian)
+
+```bash
+sudo nano /etc/default/grub
+```
+
+Add `turing_unlock.targets=all` and `iommu=pt` to `GRUB_CMDLINE_LINUX_DEFAULT` (on Intel platforms where IOMMU is off by default or requires explicit enablement, you can use `intel_iommu=on iommu=pt`):
+
+```ini
+GRUB_CMDLINE_LINUX_DEFAULT="quiet splash turing_unlock.targets=all iommu=pt"
+```
+
+Update GRUB and reboot:
+
+```bash
+sudo update-grub
+sudo reboot
+```
+
+*(If `turing_unlock` exits with an error during boot, perform a full power-off cycle to release its reserved DMA buffers before retrying.)*
+
+### 4. Verify After Reboot
+
+```bash
+# 1) Confirm both parameters are present in the kernel command line
+cat /proc/cmdline
+
+# 2) Confirm turing_unlock successfully unlocked FP16 Tensor Cores
+journalctl -k -b | grep turing_unlock
+
+# 3) Confirm all GPU IOMMU groups are in identity mode (not DMA-FQ)
+cat /sys/kernel/iommu_groups/*/type | sort | uniq -c
+```
+
+Both settings are active when all IOMMU groups show `identity`, `journalctl` confirms `turing_unlock` succeeded, and engine startup logs print `NVLink/CUDA P2P enabled between 2 cards`.
+
+---
+
+## Model Download & Format Reproduction (`UD-IQ4_NL` + Latest `MTP v2` + `Q8_0` PLE)
+
+### 1. Model & File Sources
+
+- **Main Model (`UD-IQ4_NL`), Latest `MTP`, and Vision Encoder (`mmproj`)**: [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main) (use `HF_ENDPOINT=https://hf-mirror.com` for mainland China mirror)
+  - Trunk shard: `UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf` (21.6 GB)
+  - Latest MTP (Dec 7+ release): `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2.0 GB)
+  - Vision encoder: `mmproj-F16.gguf` (899 MB)
+  - Alternative n-gram table: `UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00002-of-00002.gguf` (or `engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file`, `IQ4_NL` precision)
+- **`Q8_0` Precision n-gram Table (PLE)**: Sourced from Unsloth `Q8_0` shard 2 or the standalone `Qwen4-35B-A3B-PLE-Q8_0.gguf` (21 GB) provided by Strata.
+
+### 2. Example Download Command
+
+```bash
+export HF_ENDPOINT=https://hf-mirror.com   # omit if connecting directly to Hugging Face
+
+hf download unsloth/Qwen4-35B-A3B-GGUF \
+    UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf \
+    MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf \
+    mmproj-F16.gguf \
+    --local-dir ./qwen4-src
+```
+
+### 3. One-Command Conversion & Reproduction
+
+```bash
+cd /path/to/Strata
+OUT="/path/to/models/Qwen4-35B-A3B"
+
+# 1) Main model + Q8_0 PLE -> split-native-iq4nl-q8ple.gguf
+#    Drops blk.40.*, splits merged tensors, pads HC to LR=288, requantizes down_exps to Q4_0, merges PLE
+python3 terminal/tools/qwen4_split_native.py \
+    --gguf ./qwen4-src/UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf \
+    --ple-gguf /path/to/Qwen4-35B-A3B-PLE-Q8_0.gguf \
+    --out "$OUT/split-native-iq4nl-q8ple.gguf"
+
+# 2) Latest official MTP -> mtp-bf16/rt-lr288-v2
+#    Extracts tensors via mtp_qwen4_rt.py (no +1 norm offset), pads HC to LR=288, converts experts-q4_0.bin
+python3 terminal/tools/qwen4_mtp_lr288.py \
+    --gguf ./qwen4-src/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf \
+    --out "$OUT/mtp-bf16/rt-lr288-v2" \
+    --vocab "$OUT/mtp-bf16/rt-lr288-v2/draft_vocab.bin"
+```
+
+- Conversion scripts: `terminal/tools/qwen4_split_native.py`, `terminal/tools/qwen4_mtp_lr288.py`, `terminal/tools/mtp_qwen4_rt.py`, `terminal/tools/qwen4_split_gguf.py`.
+- Passing `UD-IQ4_NL-00002` or `engram-IQ4_NL` as `--ple-gguf` also works cleanly (the script only warns that the precision is not `Q8_0`).
+- If `draft_vocab.bin` is missing when rebuilding from scratch, generate it from the source GGUF tokenizer first using `terminal/tools/draft_vocab.py` and pass it to `--vocab`.
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
@@ -30,23 +207,6 @@
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
 
 <details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
-
-| Pack | Size | Made for |
-| --- | --- | --- |
-| **Strata Compact** | 11.49 GB | 12 GiB graphics card |
-| **Strata Balanced** | 22.64 GB | 24 GiB graphics card |
-| **Strata Ultra** | 28.08 GB | 32 GiB graphics card |
-
-**Unsloth:** UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS.
-
-Every pack starts on a 6 GiB graphics card or a Mac with 16 GiB, and runs faster with more memory.
-
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
-
-</details>
-
-<details>
 <summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
 
 | Provider | Choices |
@@ -76,13 +236,20 @@ The number in the name is the RAM the pack is made for.
 </details>
 
 <details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
+<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B</b></summary>
 
 **Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
 
+[Model guide and compatibility](docs/QWEN36.md).
+
+</details>
+
+<details>
+<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Ornith-1.5-35B-A3B</b></summary>
+
 **Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. The same architecture and engine path as Qwen3.6-35B-A3B. Catalog entry from eSPiYa's patch.
 
-[Model guide and compatibility](docs/QWEN36.md) · [Ornith sizes and setup](docs/MODELS.md#ornith-15-35b-a3b)
+[Sizes and setup](docs/MODELS.md#ornith-15-35b-a3b).
 
 </details>
 
@@ -116,7 +283,7 @@ Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-me
 Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
 downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
 
-<sub>Files: `Strata-0.2.30-windows-x64-setup.exe` · `Strata-0.2.30-linux-x86_64.AppImage` · `Strata-0.2.30-macos-arm64.dmg`</sub>
+<sub>Files: `Strata-0.2.23-windows-x64-setup.exe` · `Strata-0.2.23-linux-x86_64.AppImage` · `Strata-0.2.23-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
@@ -222,23 +389,17 @@ Thank you to everyone who supports Strata.
 <a href="https://github.com/router0mail"><img src="https://images.weserv.nl/?url=github.com/router0mail.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="router0mail" title="router0mail"></a>
 <a href="https://github.com/kingdonb"><img src="https://images.weserv.nl/?url=github.com/kingdonb.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kingdonb" title="kingdonb"></a>
 <a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
-<a href="https://github.com/monta42"><img src="https://images.weserv.nl/?url=github.com/monta42.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="monta42" title="monta42"></a>
-<a href="https://github.com/sudocarlos"><img src="https://images.weserv.nl/?url=github.com/sudocarlos.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="sudocarlos" title="sudocarlos"></a>
 
 <a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
 <a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
 <a href="https://github.com/macintog"><img src="https://images.weserv.nl/?url=github.com/macintog.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="macintog" title="macintog"></a>
+<a href="https://github.com/bisonbet"><img src="https://images.weserv.nl/?url=github.com/bisonbet.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="bisonbet" title="bisonbet"></a>
 <a href="https://github.com/vizv"><img src="https://images.weserv.nl/?url=github.com/vizv.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="vizv" title="vizv"></a>
 <a href="https://github.com/seoulworker"><img src="https://images.weserv.nl/?url=github.com/seoulworker.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="seoulworker" title="seoulworker"></a>
 <a href="https://github.com/jaceknoga"><img src="https://images.weserv.nl/?url=github.com/jaceknoga.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jaceknoga" title="jaceknoga"></a>
-<a href="https://github.com/dacendale"><img src="https://images.weserv.nl/?url=github.com/dacendale.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="dacendale" title="dacendale"></a>
-<a href="https://github.com/rbravo7054"><img src="https://images.weserv.nl/?url=github.com/rbravo7054.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="rbravo7054" title="rbravo7054"></a>
 <a href="https://github.com/jackyini"><img src="https://images.weserv.nl/?url=github.com/jackyini.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jackyini" title="jackyini"></a>
 <a href="https://github.com/moruku36"><img src="https://images.weserv.nl/?url=github.com/moruku36.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="moruku36" title="moruku36"></a>
 <a href="https://github.com/hrkgk"><img src="https://images.weserv.nl/?url=github.com/hrkgk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hrkgk" title="hrkgk"></a>
-<a href="https://github.com/chaitanyaprem"><img src="https://images.weserv.nl/?url=github.com/chaitanyaprem.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="chaitanyaprem" title="chaitanyaprem"></a>
-<a href="https://github.com/kazoob"><img src="https://images.weserv.nl/?url=github.com/kazoob.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="kazoob" title="kazoob"></a>
-<a href="https://github.com/ProPatte"><img src="https://images.weserv.nl/?url=github.com/ProPatte.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ProPatte" title="ProPatte"></a>
 <!-- supporters:end -->
 
 All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)

@@ -15,7 +15,6 @@
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
-#include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
 

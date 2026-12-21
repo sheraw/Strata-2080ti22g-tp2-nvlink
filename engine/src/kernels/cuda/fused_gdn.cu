@@ -1,6 +1,5 @@
 // src/kernels/cuda/fused_gdn.cu - see include/strata/kernels/fused_gdn.hpp.
 #include "strata/kernels/fused_gdn.hpp"
-#include "strata/kernels/gdn_pairing.hpp"
 #include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>
@@ -34,7 +33,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
     const int col = threadIdx.x;          // 0..127
     const int rg = threadIdx.y;           // 0..3
     const int tid = rg * S + col;
-    const int qh = STRATA_GDN_QH(head, h_k, h_v);
+    const int qh = head % h_k;
     if (tid < S) { sk[tid] = k[qh * S + tid]; sq[tid] = q[qh * S + tid]; }
     float s[RPG];
     float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;

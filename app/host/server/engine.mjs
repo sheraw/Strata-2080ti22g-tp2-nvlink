@@ -24,7 +24,6 @@ export function init(hub) {
     if (!engineState.running || !engineState.startedAt) return;
     engineState.uptimeSec = Math.round((Date.now() - new Date(engineState.startedAt).getTime()) / 1000);
   }, 1000);
-  engineState.timer.unref?.();
 }
 
 export function markRunning(backend) {

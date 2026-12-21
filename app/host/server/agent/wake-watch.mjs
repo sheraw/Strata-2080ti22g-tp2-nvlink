@@ -18,7 +18,7 @@ export const WAKE_EVENTS = new Set(['turn/start', 'user/message', 'step/start'])
  *                                                    the chat. Without it the first snapshot is taken as the past.
  * @returns {{ close: () => void }}
  */
-export function watchForWake({ gw, sessionId, onWake, onClose = () => {}, maxMs = 2 * 60 * 60_000, after }) {
+export function watchForWake({ gw, sessionId, onWake, maxMs = 2 * 60 * 60_000, after }) {
   let cursor = -1;
   let done = false;
   let ready = false;
@@ -29,7 +29,6 @@ export function watchForWake({ gw, sessionId, onWake, onClose = () => {}, maxMs 
     done = true;
     clearTimeout(timer);
     try { stream?.close(); } catch { /* already closed */ }
-    try { onClose(); } catch { /* best effort */ }
   };
   const see = event => {
     if (done || !ready || !event || event.seq <= cursor) return;
@@ -57,5 +56,5 @@ export function watchForWake({ gw, sessionId, onWake, onClose = () => {}, maxMs 
   });
   timer = setTimeout(close, maxMs);
   timer.unref?.();
-  return { close, get active() { return !done; } };
+  return { close };
 }

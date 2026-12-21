@@ -1,4 +1,3 @@
-import '../styles/onboarding.css';
 import { tr } from '../lib/i18n';
 import { GuidedSetup } from '../components/GuidedSetup';
 import { useNative } from '../lib/native';

@@ -199,6 +199,7 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_mmvq(const char* __restrict__ 
 #include "dense.cuh"
 #include "moe.cuh"
 #include "moe_q4k.cuh"
+#include "moe_q6k.cuh"
 
 // ---------------------------------------------------------------- f32 matrix x vectors (router, alpha / beta, gates)
 // y[t][row] = W[row] . x[t]: a warp per row (WPR = 1) or a block per row (WPR = 4 warps, the columns split), n = N
@@ -1302,17 +1303,17 @@ void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring,
     ck_launch("qsa_index");
 }
 
-void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
-                int card, void* st) {
+void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, uint16_t* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
+                int card, void* st, int* peer_cells, int* peer_ncells) {
     cudaStream_t s = (cudaStream_t) st;
     const __half* pl = reinterpret_cast<const __half*>(pooled);
-    k_idx_score_tc<<<dim3((max_pools + QSC_KEYS - 1) / QSC_KEYS, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, pl, g, scores, max_pools,
+    k_idx_score_tc<<<dim3(((max_pools + QSC_KEYS - 1) / QSC_KEYS + QSC_PPC - 1) / QSC_PPC, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, pl, g, scores, max_pools,
                                                                                                          pos0, T);
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{}, peer_cells, peer_ncells);
     ck_launch("qsa_select");
 }
 
-void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools,
+void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, uint16_t* scores, int* cells, int* n_cells, int max_pools,
                       const LaneRows& lr, int T, int card, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     if (!lr.pos || !lr.pt) throw std::runtime_error("qsa_select_lanes: no lane rows");
@@ -1357,7 +1358,7 @@ void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, 
 }
 
 void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
-         uint16_t* pooled, const KvPages& g, float* q, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
+         uint16_t* pooled, const KvPages& g, float* q, uint16_t* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
          Rope base, int card, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     if (wq) qsa_proj(wq, wk, x, y, T, st);
@@ -1372,9 +1373,37 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
         ck_launch("qsa");
         return;
     }
+#if !FNX_HIP
+    static const int dec_qsa = (int) env_int("FNX_DEC_QSA", 3);   // bit 0: tc_dec scorer, bit 1: multi-blk select
+    if (T > 4) {
+        // lookup windows: the rows share the pooled blocks; one load per block, scores bit-identical to k_idx_score
+        const size_t qs_bytes = (size_t) T * QSA_HEADS * QSA_DIM * sizeof(float);
+        k_idx_score_rows<<<(max_pools + 255) / 256, 256, qs_bytes, s>>>(q, pl, g, scores, max_pools, pos0, T);
+    } else if (T <= 4 && (dec_qsa & 1)) {
+        const int np = (max_pools + QSC_KEYS - 1) / QSC_KEYS;
+        k_idx_score_tc_dec<<<(np + QSC_DEC_PPC - 1) / QSC_DEC_PPC, 128, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
+    } else {
+        k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, LaneRows{});
+    }
+    if (T <= 4 && (dec_qsa & 2)) {
+        unsigned* d_bhist = nullptr;
+        unsigned* d_meta = nullptr;
+        cudaGetSymbolAddress((void**) &d_bhist, g_qsa_bhist);
+        cudaGetSymbolAddress((void**) &d_meta, g_qsa_meta);
+        k_idx_sel_h1<<<dim3(QSA_SEL_BLKS, T), 256, 0, s>>>(scores, max_pools, pos0, d_bhist);
+        k_idx_sel_pick1<<<T, 256, 0, s>>>(d_bhist, pos0, n_cells, d_meta);
+        k_idx_sel_h2<<<dim3(QSA_SEL_BLKS, T), 256, 0, s>>>(scores, max_pools, pos0, d_meta, d_bhist);
+        k_idx_sel_pick2<<<T, 256, 0, s>>>(d_bhist, pos0, card, cells, n_cells, d_meta);
+        k_idx_sel_emit<<<dim3(QSA_SEL_BLKS, T), 256, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, d_meta, d_bhist);
+    } else {
+        k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    }
+    ck_launch("qsa");
+#else
     k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, LaneRows{});
     k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
     ck_launch("qsa");
+#endif
 }
 
 size_t attn_scratch_floats(int) { return (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2) + (size_t) ATT_ROWS * NQH * (HD + 2); }
@@ -1426,10 +1455,10 @@ size_t attn_prompt_block_floats(int C) { return (size_t) C * ATT_OWN * AP_W; }
 void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells,
                  const int* n_cells, int card, int C, int r0, int T, float* part, void* st) {
     if (T == 0) return;   // an empty half of a one-row chunk
-#if !FNX_HIP && FNX_ARCH >= 80
+#if !FNX_HIP && FNX_ARCH >= 75
     // FNX_PFX_ATTN_I8: the INT8 tensor-core kernel (attn_prompt_i8.cuh) on int8 K/V pages, on by default on NVIDIA sm_80+ for the IQ3_S-type files and off for the others (UD-Q4_K_XL lost agent-A8 and A10 with it); FNX_PFX_ATTN_I8=0/1 overrides; HIP keeps the f16 kernel
     static const int i8_env = (int) env_int("FNX_PFX_ATTN_I8", -1);
-    const bool i8 = i8_env >= 0 ? i8_env != 0 : attn_i8_default();
+    const bool i8 = i8_env >= 0 ? i8_env != 0 : (FNX_ARCH >= 80 && attn_i8_default());
     if (i8 && g.q8) {
         static bool attr[64] = {};
         int dev = 0;
@@ -2009,8 +2038,9 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
     // FNX_PFX_GDN_TC: on by default on NVIDIA sm_80+ except for the IQ3_S-type sets (FNX_PFX_GDN_TC=0/1 overrides): Strata's tensor-core chunk scan (gdn_tc_prompt.cuh); false -> this card cannot run it, the sub-chunk kernels below do
     static const int gdn_tc_env = (int) fnx::env_int("FNX_PFX_GDN_TC", -1);   // -1: the file decides (gdn_tc_set_default)
     const bool gdn_tc = gdn_tc_env >= 0 ? gdn_tc_env != 0 : g_gdn_tc_default.load();
-    if (gdn_tc && gdn_tc_run(xc, ab, dt, a, S, y32, nk, nv, vmap, C, s)) {
-        k_gdn_pf_norm_own<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
+    bool norm_done = false;
+    if (gdn_tc && gdn_tc_run(xc, ab, dt, a, S, y32, nk, nv, vmap, C, s, qkvz, nw, eps, &norm_done)) {
+        if (!norm_done) k_gdn_pf_norm_own<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
         ck_launch("gdn_prompt");
         return;
     }
@@ -2168,6 +2198,10 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
             else gu_q4k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
             break;
         case T_Q5_K: moe_launch<T_Q5_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+        case T_Q6_K:
+            if (down) moe_launch<T_Q6_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T);
+            else gu_q6k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
+            break;  // 2026-12-17 Q6 特化：gate|up 走专用 kernel（moe_q6k.cuh），down 仍走通用路径
         case T_Q5_1: moe_launch<T_Q5_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_Q4_0: moe_launch<T_Q4_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_Q8_0: moe_launch<T_Q8_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
@@ -2216,6 +2250,7 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int 
     switch (A.type) {
         case T_Q4_K: gu_q4k_launch(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_Q5_K: gu_sd_launch<T_Q5_K>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+        case T_Q6_K: gu_q6k_launch(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;  // 2026-12-17 Q6 特化
         case T_Q5_1: gu_sd_launch<T_Q5_1>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_Q4_0: gu_sd_launch<T_Q4_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_Q8_0: gu_sd_launch<T_Q8_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
@@ -2243,6 +2278,14 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
             }
             break;
         case T_Q5_K: moe_launch_big<T_Q5_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+        case T_Q6_K:
+            if (down) moe_launch_big<T_Q6_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s);
+            else {
+                if (w.ncols != N || w.row_a != (size_t) N / 256 * 210) throw std::runtime_error("moe gate|up q6_K: row layout");
+                k_moe_gu_q6k_big<<<dim3((w.nrows + Q6K_ROWS - 1) / Q6K_ROWS, njobs_cap), Q6K_THREADS, 0, s>>>(
+                    w, jobs, njobs, (const block_q8_1*) in, (float*) out);
+            }
+            break;  // 2026-12-17 Q6 特化（FNX_PF_MOE_Q8=1 走此表）
         case T_Q5_1: moe_launch_big<T_Q5_1>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_Q4_0: moe_launch_big<T_Q4_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_Q8_0: moe_launch_big<T_Q8_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
@@ -2283,10 +2326,10 @@ void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st) {
 namespace fnx {
 #if FNX_KPART == 6
 namespace {
-template <int R, bool SPLIT, bool SEG>
+template <int R, bool SPLIT, bool SEG, int THREADS = Q8S_THREADS, int TC = 4>
 void q8s_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, const int8_t* tq, const float* td, int T, cudaStream_t s) {
-    const dim3 grid((rows + Q8S_THREADS / 32 * R - 1) / (Q8S_THREADS / 32 * R));
-#define FNX_Q8S(t) k_q8s<t, R, SPLIT, SEG><<<grid, Q8S_THREADS, 0, s>>>(g, rows, cols, y, tq, td)
+    const dim3 grid((rows + THREADS / 32 * R - 1) / (THREADS / 32 * R));
+#define FNX_Q8S(t) k_q8s<t, R, SPLIT, SEG, THREADS, TC><<<grid, THREADS, 0, s>>>(g, rows, cols, y, tq, td)
     switch (T) {
         case 1: FNX_Q8S(1); break;
         case 2: FNX_Q8S(2); break;
@@ -2308,13 +2351,13 @@ void q8s_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, const 
     }
 #undef FNX_Q8S
 }
-template <int R, bool SEG>
+template <int R, bool SEG, int THREADS = Q8S_THREADS, int TC = 4>
 void q8s_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, int T, cudaStream_t s) {
     int8_t* tq;
     float* td;
     twin_of(y, cols, tq, td);
-    if (tq) q8s_launch<R, true, SEG>(g, rows, cols, y, tq, td, T, s);
-    else q8s_launch<R, false, SEG>(g, rows, cols, y, nullptr, nullptr, T, s);
+    if (tq) q8s_launch<R, true, SEG, THREADS, TC>(g, rows, cols, y, tq, td, T, s);
+    else q8s_launch<R, false, SEG, THREADS, TC>(g, rows, cols, y, nullptr, nullptr, T, s);
 }
 template <bool SEG>
 void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st) {
@@ -2322,9 +2365,13 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
     const block_q8_1* yq = (const block_q8_1*) y;
     cudaStream_t s = (cudaStream_t) st;
     // rows per warp: four for big matrices (activation loads shared by more rows), one when that leaves few blocks. The
-    // segmented variant only for its one use, q/k/v (8192 rows and more): fewer kernels to compile
+    // segmented variant serves q/k/v in one launch; the row count is a runtime argument, so the fused q|k|v (4608 rows on
+    // the two-card split: 4096 q + 256 k + 256 v) runs here too, four rows a warp (144 blocks of 256 threads).
     if constexpr (SEG) {
-        if (rows < 8192) throw std::runtime_error("q8s_gemv_segs: compiled for 8192 rows or more (q, k and v)");
+#if FNX_Q4LITE
+        if (T > 8) q8s_launch<4, SEG, 128, 4>(g, rows, cols, yq, T, s);   // probe-q8s: rows >= 8192, T > 8 (same bits)
+        else
+#endif
         q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
     } else {
 #if FNX_27B
@@ -2334,6 +2381,18 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
         else if (T <= 4) q8s_launch<1, SEG>(g, rows, cols, yq, T, s);
         else if (rows >= 8192) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
 #else
+#if FNX_Q4LITE
+        // kernel-iter probe, 2026-12-16 (probe-q8s): the T>8 lookup windows are not at the bandwidth floor; a block of
+        // 128 threads with 4 rows a warp (>= 8192 rows), 128 with 2 rows (4096..8191) and 256 with 2 rows, TC=8
+        // (below 4096) measured bitwise equal and faster (head 1207 -> 749 us, qkv 82 -> 68 us, share 15.4 -> 11.8 us).
+        if (T > 8) {
+            if (rows >= 8192) q8s_launch<4, SEG, 128, 4>(g, rows, cols, yq, T, s);
+            else if (rows >= 4096) q8s_launch<2, SEG, 128, 4>(g, rows, cols, yq, T, s);
+            else q8s_launch<2, SEG, 256, 8>(g, rows, cols, yq, T, s);
+            ck_launch("q8s_gemv");
+            return;
+        }
+#endif
         if (rows >= 8192) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
 #endif
         else if (rows >= 4096) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);

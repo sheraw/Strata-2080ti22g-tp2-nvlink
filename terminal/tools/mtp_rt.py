@@ -34,7 +34,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _paths import gguf_lib  # noqa: E402
 gguf = gguf_lib()
 
-H, FF, NE = 2560, 640, 512
+H, FF, NE = 2560, 640, 512      # defaults: Flash-Next.  Overwritten from the packed file's own shapes below, so a
+                                # model of another shape (Qwen4-35B-A3B: 2048, 512, 256) packs unbaked.
 BLOB = 3 * (H * FF * 18 // 64)
 Q8 = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
       "self_attn.v_proj.weight", "self_attn.o_proj.weight", "self_attn.indexer.index_qk_proj.weight",
@@ -83,15 +84,21 @@ def main() -> int:
     d_type = int(dn_t.tensor_type)
     gu = np.asarray(gu_t.data)
     dn = np.asarray(dn_t.data)
-    # The sizes from the tensors (gu: [NE, 2*FF, row], dn: [NE, H, row]): Flash-Next's 2560/640/512 above, Qwen4-35B's
-    # 2048/512/256 - the checks below still hold either to the file's own shapes.
+    # The shapes, not a constant: gate_up is (NE, 2*FF, H row bytes), down is (NE, H, FF row bytes).  Flash-Next is
+    # 2560 / 640 / 512 and Qwen4-35B-A3B is 2048 / 512 / 256; the block size of each quant gives the element count.
     global H, FF, NE, BLOB
-    NE, FF, H = int(gu.shape[0]), int(gu.shape[1]) // 2, int(dn.shape[1])
+    _gu_blk, _gu_bsz = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType(gu_type)]
+    _d_blk, _d_bsz = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType(d_type)]
+    NE = int(gu.shape[0])
+    FF = int(gu.shape[1]) // 2
+    H = int(gu.shape[2]) // _gu_bsz * _gu_blk
+    if int(dn.shape[1]) != H or int(dn.shape[2]) // _d_bsz * _d_blk != FF:
+        raise ValueError(f"expert shapes disagree: gate_up {gu.shape} says H={H}, FF={FF}; down {dn.shape} says "
+                         f"H={int(dn.shape[1])}, FF={int(dn.shape[2]) // _d_bsz * _d_blk}")
     BLOB = 3 * (H * FF * 18 // 64)
     exp_meta = out / "experts.txt"
     q2_0_id = int(gguf.GGMLQuantizationType.Q2_0)
     if gu_type == q2_0_id and d_type == q2_0_id:
-        # Q2_0 rows: 64-element blocks of 18 bytes (Flash-Next: 720 = 2560/64*18 and 180 = 640/64*18)
         assert gu.shape == (NE, 2 * FF, H // 64 * 18) and dn.shape == (NE, H, FF // 64 * 18), (gu.shape, dn.shape)
         with open(out / "experts.bin", "wb") as f:
             for e in range(NE):

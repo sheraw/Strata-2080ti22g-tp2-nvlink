@@ -29,6 +29,19 @@ struct Job {
 #endif
 constexpr int PF_JOB = FNX_PF_JOB;
 static_assert(PF_JOB == 64 || PF_JOB == 128, "PF_JOB: 64 or 128");
+// FNX_PF_SH_MOE: the shared expert's rows in the routed MoE launches (see moe_mma.cuh / k_moe_mma).
+struct ScSh {
+    int on, ffs, ntok, rtiles, ntr, m;
+    const uint16_t* x;      // gate|up input: xh [ntok][N] f16 bits
+    const uint16_t* wf;     // gate|up weights as f16 bits [m][N] (k_q8s_f16 of the Q8S shared gate|up)
+    const int8_t* wq;       // down weights: Q8S q [m][ffs]
+    const uint16_t* wd;     // down weights: Q8S d [m][ffs/32]
+    const int8_t* tq;       // down input: the q8_1 twin int8 values [ntok][ffs]
+    const float* td;        // down input: twin scales [ntok][ffs/32]
+    float* out;             // [ntok][m] (shg for gate|up, sh_down_out for down)
+    int ncols;              // gate|up: N; down: ffs
+};
+struct ShGrid { ScSh s; };
 struct BigJob {
     int w;
     int n;
@@ -216,13 +229,13 @@ void set_prompt_rows(int rows);
 void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring, uint16_t* pooled, const KvPages& g, float* q, const int* pos0, int T,
                float eps, Rope base, void* st);
 // the scores and the selection of rows whose query is in q
-void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
-                int card, void* st);
+void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, uint16_t* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
+                int card, void* st, int* peer_cells = nullptr, int* peer_ncells = nullptr);
 // the same with the decode path's scores (qsa's), for a batched window's T rows of their own lanes (lr)
-void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools,
+void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, uint16_t* scores, int* cells, int* n_cells, int max_pools,
                       const LaneRows& lr, int T, int card, void* st);
 void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
-         uint16_t* pooled, const KvPages& g, float* q, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
+         uint16_t* pooled, const KvPages& g, float* q, uint16_t* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
          Rope base, int card, void* st);
 // the merge of the cards' attention partials: this card's receive slots ([2 sets][NCARD - 1 steps][ATT_ROWS][ATT_OWN heads][HD + 2] fp32
 // words) and the next card's
@@ -300,9 +313,9 @@ void moe_gate_up_big(const DW& A, size_t sa, const BigJob* jobs, const int* njob
 void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const float* gu, float* part, void* st);
 // the routed experts on the tensor cores (moe_mma.cuh): gate|up from f16 activation rows [token][N]; down from h16, the
 // f16 swiglu rows [pair][ff] that swiglu_h16 writes from gate|up's output
-void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st);
+void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st, const void* shg = nullptr);
 void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st);
-void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st);
+void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st, const void* shg = nullptr);
 // a decode window's layer with an ExpertCache (model.hpp): the experts router_route's plan listed copied in from RAM to
 // their new slots by a grid of the SMs (wide 16-byte reads; the MoE kernels' own reads over the link are latency-bound).
 // With jobs, the plan runs here first, a launch of its own (when router_route did not plan)

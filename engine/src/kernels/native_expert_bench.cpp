@@ -8,6 +8,9 @@
 // Modes are STRATA_EXP_MODE values.  A group is one expert (distinct blobs, ~2 MB each, so G >= 8 does not fit
 // in L2); its entries read distinct tokens of an 8-token window.  The output must be bitwise equal to the
 // reference mode's: the verify window's text depends on it.
+// BENCH_EXPDEC_AB=1: reference EXPDEC off, candidate on (even when both modes are the same).
+// Down EXPDEC is disabled in both arms. STRATA_SM75_EXPDEC_GU_TYPE=22 selects the opt-in sm75 GU family.
+// Use modes -1 -1 with STRATA_EXP_MODE unset to retain the production automatic down-mode rule.
 //
 // --nibble (STRATA_EXPERT_NIBBLE, strata/core/expert_nibble.hpp): the layer's 512 experts as GGUF blobs (P, the
 // production kernels) and as 4-bit slots made by the engine's transcoder (N: native_expert_layout_nib); the verify
@@ -58,6 +61,20 @@ int main(int argc, char** argv) {
     }
     const int G = std::atoi(argv[3]), T = std::atoi(argv[4]), mref = std::atoi(argv[5]), mode = std::atoi(argv[6]);
     const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
+    const char* expdec_ab_env = std::getenv("BENCH_EXPDEC_AB");
+    const bool expdec_ab = expdec_ab_env && std::strcmp(expdec_ab_env, "1") == 0;
+    const char* iq3_ab_env = std::getenv("BENCH_IQ3_FUSED_AB");
+    const bool iq3_ab = iq3_ab_env && std::strcmp(iq3_ab_env, "1") == 0;
+    if (iq3_ab) std::printf("# IQ3 GU-only A/B: reference off, candidate on; automatic down rule retained\n");
+    const int original_expdec = K::native_expert_expdec();
+    const auto original_expdec_params = K::native_expert_expdec_params();
+    if (expdec_ab) {
+        auto p = original_expdec_params;
+        p.down = 0;
+        K::native_expert_set_expdec_params(p);
+        std::printf("# BENCH_EXPDEC_AB=1: reference EXPDEC=0, candidate EXPDEC=1, down EXPDEC=0; selected GU type %s\n",
+                    std::getenv("STRATA_SM75_EXPDEC_GU_TYPE") ? std::getenv("STRATA_SM75_EXPDEC_GU_TYPE") : "unset");
+    }
     const int NTOK = 8;
     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
     const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
@@ -98,11 +115,30 @@ int main(int argc, char** argv) {
         std::normal_distribution<float> nd(0.f, 1.f);
         std::vector<float> x((size_t) NTOK * H);
         for (auto& v : x) v = nd(rng);
-        const int NE = G * T;
+        // BENCH_ENTRIES=csv: per-group expert-token entries (real routing occupancy; default T each).
+        // BENCH_START0=n: start[0] = n, as a window's PCIe share gives it (entries indexed from n).
+        std::vector<int> per_group;
+        {
+            const char* e = std::getenv("BENCH_ENTRIES");
+            if (e != nullptr && e[0] != '\0') {
+                std::string csv = e;
+                for (size_t from = 0; from <= csv.size();) {
+                    const size_t comma = csv.find(',', from);
+                    per_group.push_back(std::atoi(csv.substr(from, comma == std::string::npos ? std::string::npos : comma - from).c_str()));
+                    if (comma == std::string::npos) break;
+                    from = comma + 1;
+                }
+                if ((int) per_group.size() != G) { std::fprintf(stderr, "BENCH_ENTRIES needs %d values\n", G); return 2; }
+                for (int v : per_group) if (v < 0 || v > 8) { std::fprintf(stderr, "entries per group 0..8\n"); return 2; }
+            } else per_group.assign((size_t) G, T);
+        }
+        const int start0 = std::getenv("BENCH_START0") ? std::max(0, std::atoi(std::getenv("BENCH_START0"))) : 0;
+        int NE = 0;
+        for (int v : per_group) NE += v;
         // BENCH_CAP=n: the launch is sized for n possible groups (the engine passes n_tokens * K), G of them real: what the empty block rows cost
-        const int CAP = std::getenv("BENCH_CAP") ? std::max(G, std::atoi(std::getenv("BENCH_CAP"))) : G, CAPE = std::max(NE, CAP);
-        std::vector<unsigned long long> ptr(G);
-        std::vector<int32_t> start(G + 1), dst(NE), tok(NE);
+        const int CAP = std::getenv("BENCH_CAP") ? std::max(G, std::atoi(std::getenv("BENCH_CAP"))) : G, CAPE = std::max(start0 + NE, CAP);
+        std::vector<unsigned long long> ptr(CAP);
+        std::vector<int32_t> start(CAP + 1, start0 + NE), dst((size_t) std::max(CAPE, 1)), tok((size_t) std::max(CAPE, 1));
         const auto L = K::native_expert_layout(f.gu_type, f.d_type, H, FF);
         uint8_t* dblob;
         void *dx, *dxq, *dscr;
@@ -113,72 +149,88 @@ int main(int argc, char** argv) {
         cudaMalloc(&dx, x.size() * 4);
         cudaMalloc(&dxq, (size_t) NTOK * H / 32 * 36);
         cudaMalloc(&dscr, K::native_expert_scratch_bytes(CAPE, FF));
-        cudaMalloc((void**) &dout, (size_t) NE * H * 4);
-        cudaMalloc((void**) &dptr, (size_t) G * 8);
-        cudaMalloc((void**) &dstart, (size_t) (G + 1) * 4);
+        cudaMalloc((void**) &dout, (size_t) std::max(NE, 1) * H * 4);
+        cudaMalloc((void**) &dptr, (size_t) CAP * 8);
+        cudaMalloc((void**) &dstart, (size_t) (CAP + 1) * 4);
         cudaMalloc((void**) &dn, 4);
-        cudaMalloc((void**) &ddst, (size_t) NE * 4);
-        cudaMalloc((void**) &dtok, (size_t) NE * 4);
+        cudaMalloc((void**) &ddst, (size_t) std::max(CAPE, 1) * 4);
+        cudaMalloc((void**) &dtok, (size_t) std::max(CAPE, 1) * 4);
+        int at = start0;
         for (int g = 0; g < G; ++g) {
             ptr[g] = (unsigned long long) (dblob + (size_t) g * f.bytes);
-            start[g] = g * T;
-            for (int j = 0; j < T; ++j) {
-                dst[g * T + j] = g * T + j;
-                tok[g * T + j] = (g * 3 + j) % NTOK;
+            start[g] = at;
+            for (int j = 0; j < per_group[g]; ++j) {
+                dst[at + j] = at - start0 + j;   // dst row of out: dense from 0
+                tok[at + j] = (g * 3 + j) % NTOK;
             }
+            at += per_group[g];
         }
-        start[G] = NE;
+        start[G] = at;
+        NE = at - start0;
         cudaMemcpy(dblob, blobs.data(), blobs.size(), cudaMemcpyHostToDevice);
         cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(dptr, ptr.data(), (size_t) G * 8, cudaMemcpyHostToDevice);
-        cudaMemcpy(dstart, start.data(), (size_t) (G + 1) * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dptr, ptr.data(), (size_t) CAP * 8, cudaMemcpyHostToDevice);
+        cudaMemcpy(dstart, start.data(), (size_t) (CAP + 1) * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dn, &G, 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(ddst, dst.data(), (size_t) NE * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(dtok, tok.data(), (size_t) NE * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(ddst, dst.data(), (size_t) std::max(CAPE, 1) * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dtok, tok.data(), (size_t) std::max(CAPE, 1) * 4, cudaMemcpyHostToDevice);
         K::quantize_q8_1_rows((const float*) dx, NTOK, H, dxq, s);
-        auto run = [&](int m, int phase) {
+        auto run = [&](int m, int phase, bool candidate) {
+            if (expdec_ab) K::native_expert_set_expdec(candidate ? 1 : 0);
+            if (iq3_ab) K::native_expert_set_iq3_fused_gu(candidate ? 1 : 0);
             K::native_expert_set_mode(m, phase);
             K::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, CAP, CAPE, dxq, dscr, dout, s);
         };
-        std::vector<float> ref((size_t) NE * H), got((size_t) NE * H);
+        std::vector<float> ref((size_t) std::max(NE, 1) * H), got((size_t) std::max(NE, 1) * H);
+        const size_t float_area = ((size_t) CAPE * FF * 4 + 255) & ~(size_t)255;
+        const size_t active_hq_bytes = (size_t) NE * (FF / 32) * 36;
+        uint8_t* active_hq = (uint8_t*) dscr + 3 * float_area + (size_t) start0 * (FF / 32) * 36;
+        std::vector<uint8_t> ref_hq(active_hq_bytes), got_hq(active_hq_bytes);
         cudaMemsetAsync(dout, 0xff, got.size() * 4, s);
-        run(mref, 0);
+        run(mref, 0, false);
         cudaMemcpyAsync(ref.data(), dout, ref.size() * 4, cudaMemcpyDeviceToHost, s);
+        if (active_hq_bytes) cudaMemcpyAsync(ref_hq.data(), active_hq, active_hq_bytes, cudaMemcpyDeviceToHost, s);
         cudaMemsetAsync(dout, 0xff, got.size() * 4, s);
-        run(mode, 0);
+        run(mode, 0, true);
         cudaMemcpyAsync(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost, s);
+        if (active_hq_bytes) cudaMemcpyAsync(got_hq.data(), active_hq, active_hq_bytes, cudaMemcpyDeviceToHost, s);
         if (cudaStreamSynchronize(s) != cudaSuccess) { std::printf("layer %d: CUDA error\n", l); return 1; }
         size_t ndiff = 0;
+        size_t hq_diff = 0;
+        for (size_t i = 0; i < active_hq_bytes; ++i) hq_diff += ref_hq[i] != got_hq[i];
+        std::printf("active hq bytes %zu, differing %zu\n", active_hq_bytes, hq_diff);
+        if (hq_diff) ++failures;
         double worst = 0;
         for (size_t i = 0; i < ref.size(); ++i)
-            if (std::memcmp(&ref[i], &got[i], 4) != 0) {
+            if (i < (size_t) NE * H &&
+                (std::memcmp(&ref[i], &got[i], 4) != 0 || !std::isfinite(ref[i]) || !std::isfinite(got[i]))) {
                 ++ndiff;
                 worst = std::fmax(worst, std::fabs((double) ref[i] - got[i]) / (std::fabs((double) ref[i]) + 1e-6));
             }
-        auto time = [&](int m, int phase) {
-            for (int i = 0; i < 10; ++i) run(m, phase);
+        auto time = [&](int m, int phase, bool candidate) {
+            for (int i = 0; i < 10; ++i) run(m, phase, candidate);
             cudaEventRecord(e0, s);
-            for (int i = 0; i < iters; ++i) run(m, phase);
+            for (int i = 0; i < iters; ++i) run(m, phase, candidate);
             cudaEventRecord(e1, s);
             cudaEventSynchronize(e1);
             float ms = 0;
             cudaEventElapsedTime(&ms, e0, e1);
             return 1e3 * ms / iters;
         };
-        const double gu_b = (double) G * 2 * f.up_off, d_b = (double) G * dsz;
+        const double gu_b = (double) NE * f.up_off, d_b = (double) NE * dsz;
         double us[2][3] = {{1e30, 1e30, 1e30}, {1e30, 1e30, 1e30}};
         for (int round = 0; round < 3; ++round)   // interleaved, the minimum: the clocks wander between runs
             for (int k = 0; k < 2; ++k)
-                for (int p = 0; p < 3; ++p) us[k][p] = std::fmin(us[k][p], time(k ? mode : mref, p));
+                for (int p = 0; p < 3; ++p) us[k][p] = std::fmin(us[k][p], time(k ? mode : mref, p, k != 0));
         uint64_t fnv = 1469598103934665603ull;   // FNV-1a of the output bytes: equal hashes across two builds = bitwise equal outputs
         for (size_t i = 0; i < got.size() * 4; ++i) fnv = (fnv ^ reinterpret_cast<const uint8_t*>(got.data())[i]) * 1099511628211ull;
         std::printf("hash %016llx\n", (unsigned long long) fnv);
         std::printf("layer %2d %-7s/%-6s G %d T %d | mode %d: all %7.1f us  gu %7.1f us (%3.0f GB/s)  down %6.1f us (%3.0f GB/s)"
                     " | mode %d: all %7.1f us  gu %7.1f us (%3.0f GB/s)  down %6.1f us (%3.0f GB/s) | %s\n",
-                    l, ggml_type_name((ggml_type) f.gu_type), ggml_type_name((ggml_type) f.d_type), G, T,
+                    l, ggml_type_name((ggml_type) f.gu_type), ggml_type_name((ggml_type) f.d_type), G, NE,
                     mref, us[0][0], us[0][1], gu_b / us[0][1] / 1e3, us[0][2], d_b / us[0][2] / 1e3,
                     mode, us[1][0], us[1][1], gu_b / us[1][1] / 1e3, us[1][2], d_b / us[1][2] / 1e3,
-                    ndiff ? "DIFFERS" : "bitwise equal");
+                    NE == 0 ? "EMPTY: no numerical outputs" : ndiff ? "DIFFERS or unwritten" : "bitwise equal (finite outputs)");
         if (ndiff) {
             std::printf("          %zu of %zu outputs differ, worst rel %.2e\n", ndiff, ref.size(), worst);
             ++failures;
@@ -186,6 +238,11 @@ int main(int argc, char** argv) {
         K::native_expert_set_mode(-1, 0);
         cudaFree(dblob); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout); cudaFree(dptr);
         cudaFree(dstart); cudaFree(dn); cudaFree(ddst); cudaFree(dtok);
+    }
+    if (iq3_ab) K::native_expert_set_iq3_fused_gu(-1);
+    if (expdec_ab) {
+        K::native_expert_set_expdec(original_expdec);
+        K::native_expert_set_expdec_params(original_expdec_params);
     }
     std::printf("native_expert_bench: %d differing\n", failures);
     return failures ? 1 : 0;
