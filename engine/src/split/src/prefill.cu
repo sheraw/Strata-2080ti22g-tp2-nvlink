@@ -1395,11 +1395,19 @@ void Engine::prefill_alloc() {
 size_t Engine::pf_stage_bytes(int c) const {
     const CardW& w = m_.cards[c];
     if (!w.ec.n_slots) return 0;
-    // a stage holds the largest layer's experts not in a slot at the start, FNX_PF_STAGE_MIB at most
+    // a stage holds the largest layer's experts not in a slot at the start, FNX_PF_STAGE_MIB at most.
+    // 2026-12-21: with FNX_ARENA the pool's own pages run out at ~318k positions and the arena then lends the
+    // experts' slots to the K/V pool: those experts are only in host memory from then on, and with no stage the
+    // prompt path reads their weights in place over PCIe (moe+sh in FNX_PF_BREAKDOWN grew 1.5 s -> 8.7 s a pass past
+    // that point). Any of the arena pool's slots can be lent, so size the stage for the largest layer's experts.
     size_t most = 0;
     for (int l = 0; l < NL; ++l) {
         size_t n = 0;
         for (int e = 0; e < NEXP; ++e) n += m_.resident[(size_t) l][(size_t) e] ? 0 : 1;
+        if (m_.arena && w.ec.arena_pool >= 0 && w.ec.pool_of[l] == w.ec.arena_pool) {
+            const int lendable = w.ec.n[w.ec.arena_pool] - EXPERT_WINDOW_SLOTS;
+            n = std::max<size_t>(n, (size_t) std::max(0, std::min(NEXP, lendable)));
+        }
         most = std::max(most, n * (w.L[(size_t) l].gu_e_stride + w.L[(size_t) l].down_e_stride));
     }
     const long long stage_mib = env_int("FNX_PF_STAGE_MIB", 384);
