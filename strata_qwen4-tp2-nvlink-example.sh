@@ -131,6 +131,13 @@ for _k in ("FNX_OP_TIME", "FNX_EAGER", "FNX_PF_TIMING", "FNX_PF_BREAKDOWN", "FNX
     if _v not in (None, "", "0"):
         env[_k] = _v
 
+# Turing fused prefill switches (2026-12-21): forward only when set in the unit env
+for _k in ("STRATA_PF_FUSED", "STRATA_PF_FUSED_SM75", "STRATA_PF_FUSED_Q6K", "STRATA_PF_FUSED_SM75_KQ", "STRATA_PF_FUSED_KQ",
+           "STRATA_PF_FUSED_Q6K", "STRATA_SM75_PERF", "STRATA_PF_FUSED_SM75_IQ"):
+    _v = os.environ.get(_k)
+    if _v not in (None, ""):
+        env[_k] = _v
+
 cfg = {
     "exe": engine,
     "args": args,
