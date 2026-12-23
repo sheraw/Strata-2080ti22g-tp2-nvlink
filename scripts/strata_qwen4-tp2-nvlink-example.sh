@@ -120,7 +120,25 @@ env = {
     # reserve fell back to 512 and QSA split to 1 -> gdn_prompt illegal memory access at 14:04).
     "FNX_PF_QSA_SPLIT": os.environ.get("FNX_PF_QSA_SPLIT", "0"),
     "FNX_ARENA_RESERVE_MIB": os.environ.get("FNX_ARENA_RESERVE_MIB", "2048"),
+    # 2026-12-22: HC calibration loose mode (LT=2) must reach the engine via the config env.
+    "FNX_PF_HCSPLIT_LT": os.environ.get("FNX_PF_HCSPLIT_LT", "1"),
+    # 2026-12-19: 共享专家并入 MoE launch（FNX_PF_EXTRA=2，已禁用）与 swiglu 合并（=1）；0 = 原路径。
+    "FNX_PF_EXTRA": os.environ.get("FNX_PF_EXTRA", "0"),
 }
+
+# 2026-12-20: 路由延时测量开关透传（opt-in；未设置时与生产完全一致）。
+# 注意 FNX_EAGER 在引擎侧是「非空即生效」（getenv() != nullptr），所以这里显式过滤空串和 0。
+for _k in ("FNX_OP_TIME", "FNX_EAGER", "FNX_PF_TIMING", "FNX_PF_BREAKDOWN", "FNX_OP_TIME_W"):
+    _v = os.environ.get(_k)
+    if _v not in (None, "", "0"):
+        env[_k] = _v
+
+# Turing fused prefill switches (2026-12-21): forward only when set in the unit env
+for _k in ("STRATA_PF_FUSED", "STRATA_PF_FUSED_SM75", "STRATA_PF_FUSED_Q6K", "STRATA_PF_FUSED_SM75_KQ", "STRATA_PF_FUSED_KQ",
+           "STRATA_PF_FUSED_Q6K", "STRATA_SM75_PERF", "STRATA_PF_FUSED_SM75_IQ", "STRATA_Q40_DOWN"):
+    _v = os.environ.get(_k)
+    if _v not in (None, ""):
+        env[_k] = _v
 
 cfg = {
     "exe": engine,
@@ -134,6 +152,11 @@ cfg = {
     "gpu": [int(g) for g in gpus.split(",") if g.strip()],
     "gpus_asked": True,
     "drafting": "mtp",
+    # 2026-12-17: 推理段整段重复（thinking 循环）的服务端防护。
+    # - reasoning_loop_recovery: "recover" 检测到重复段落后切低 effort 继续，并抬高 presence penalty 打断循环；
+    # - reasoning_budget_tokens: 思考上限（不设时按 max_tokens 自动算是 98304，太大），防止不受控的长思考。
+    "reasoning_loop_recovery": os.environ.get("REASONING_LOOP_RECOVERY", "recover"),
+    "reasoning_budget_tokens": int(os.environ.get("REASONING_BUDGET_TOKENS", "32768")),
 }
 
 if vision_on not in ("", "0"):
