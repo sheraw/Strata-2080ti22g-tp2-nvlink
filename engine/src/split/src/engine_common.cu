@@ -1472,15 +1472,19 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
         ++cap_stat[1].n;
         cap_stat[1].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
     }
-    on_cards([&](int c) {
+    // 2026-12-23 (draft copy restructure): the five small copies and ev0 are enqueued here, by this thread, for
+    // both cards before the pool runs. CardPool's f(1..) worker delay had put card1's copies at 0.20-0.25 ms after
+    // card0's 0.03 (10:25 dprof), and card0's in-graph ring/QSA spin then absorbed the delay (graph 1.23 vs 0.93).
+    // Stream-ordered calls take the stream explicitly, so the calling thread may enqueue for any card; kernel and
+    // graph launches (which bind to the current device) stay inside on_cards. Pure data movement: every stream keeps
+    // its own order and the computation is untouched.
+    for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
+        ck(cudaSetDevice(b.dev), "setdevice");
         if (dt_on) {
+            // events are context-bound: create them under this card's device (the pool's worker threads have no
+            // pinned context of their own — see the 10:14/10:20 relay deaths in engine history).
             if (!dte_m0[c]) {
-                // events are context-bound and CardPool::run only pins dev0 for f(0): create them explicitly on
-                // this card's device (ev0/ev1 get the same treatment under cudaSetDevice in engine.cu:201).
-                // 10:14 lesson: unchecked creation on the wrong context made the record fail with an invalid
-                // handle whose stale error surfaced under a later ck() (rms_norm_rows) — check everything here.
-                ck(cudaSetDevice(cb_[c]->dev), "dprof setdevice");
                 ck(cudaEventCreate(&dte_m0[c]), "dprof event create");
                 ck(cudaEventCreate(&dte_g1[c]), "dprof event create");
             }
@@ -1493,6 +1497,9 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
                            cudaMemcpyHostToDevice, b.st), "draft penalties");
         if (pen_k[c]) ck(cudaMemcpyAsync(b.mtp_pen_par, h_.mtp_pen_par, 3 * 4, cudaMemcpyHostToDevice, b.st), "draft penalties");
         ck(cudaEventRecord(b.ev0, b.st), "event");
+    }
+    on_cards([&](int c) {
+        CardBuf& b = *cb_[c];
         ck(cudaGraphLaunch(b.mtp_graphs[T].exec, b.st), "graph launch");
         if (dt_on) ck(cudaEventRecord(dte_g1[c], b.st), "dprof event record");
         const MtpCard& mc = mtp_->cards[c];
