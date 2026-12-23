@@ -1744,6 +1744,15 @@ class StrataEngine:
                     if colon and offered.isdigit() and accepted.isdigit():
                         self.last["drafts_offered"] = (self.last.get("drafts_offered") or 0) + int(offered)
                         self.last["drafts_accepted"] = (self.last.get("drafts_accepted") or 0) + int(accepted)
+            if not any(t.startswith("drafts=") for t in f[5:]) and len(f) >= 8 \
+                    and f[5].isdigit() and f[6].isdigit():
+                # 2026-12-22: the sfnx (TP2 split) engine's BDONE carries its draft counters positionally
+                # (`BDONE <slot> <produced> <finish> <ms> <accepted> <offered> <rounds>`, sfnx.cpp finish_slot),
+                # unlike upstream generate.cpp's key=value `drafts=<offered>:<accepted>`. Without this the batch
+                # slots' requests always answered draft_n / draft_n_accepted = 0 while the engine did draft
+                # (its stderr says "drafts N of M"); the solo DONE line was parsed positionally already.
+                self.last["drafts_accepted"] = (self.last.get("drafts_accepted") or 0) + int(f[5])
+                self.last["drafts_offered"] = (self.last.get("drafts_offered") or 0) + int(f[6])
 
     def _raise_if_fatal_gpu(self, line: str) -> None:
         """#4350: the engine's ERR line "fatal GPU error: ..." means it is ending (its GPU context is gone).  The request in flight fails
