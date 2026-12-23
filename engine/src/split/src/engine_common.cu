@@ -1472,9 +1472,16 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     on_cards([&](int c) {
         CardBuf& b = *cb_[c];
         if (dt_on) {
-            if (!dte_m0[c]) cudaEventCreate(&dte_m0[c]);
-            if (!dte_g1[c]) cudaEventCreate(&dte_g1[c]);
-            cudaEventRecord(dte_m0[c], b.st);
+            if (!dte_m0[c]) {
+                // events are context-bound and CardPool::run only pins dev0 for f(0): create them explicitly on
+                // this card's device (ev0/ev1 get the same treatment under cudaSetDevice in engine.cu:201).
+                // 10:14 lesson: unchecked creation on the wrong context made the record fail with an invalid
+                // handle whose stale error surfaced under a later ck() (rms_norm_rows) — check everything here.
+                ck(cudaSetDevice(cb_[c]->dev), "dprof setdevice");
+                ck(cudaEventCreate(&dte_m0[c]), "dprof event create");
+                ck(cudaEventCreate(&dte_g1[c]), "dprof event create");
+            }
+            ck(cudaEventRecord(dte_m0[c], b.st), "dprof event record");
         }
         ck(cudaMemcpyAsync(b.mtp_src, src[c], (size_t) T * ROW_W * 4, cudaMemcpyDeviceToDevice, b.st), "draft source rows");
         ck(cudaMemcpyAsync(b.mtp_emb, h_.mtp_emb, (size_t) T * N * 4, cudaMemcpyHostToDevice, b.st), "draft embeddings");
@@ -1484,7 +1491,7 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
         if (pen_k[c]) ck(cudaMemcpyAsync(b.mtp_pen_par, h_.mtp_pen_par, 3 * 4, cudaMemcpyHostToDevice, b.st), "draft penalties");
         ck(cudaEventRecord(b.ev0, b.st), "event");
         ck(cudaGraphLaunch(b.mtp_graphs[T].exec, b.st), "graph launch");
-        if (dt_on) cudaEventRecord(dte_g1[c], b.st);
+        if (dt_on) ck(cudaEventRecord(dte_g1[c], b.st), "dprof event record");
         const MtpCard& mc = mtp_->cards[c];
         const int nv = mc.dv1 - mc.dv0, last = MTP_HEAD_EVERY_ROW ? T - 1 : 0;   // the last row's head row
         if (cands && nv > 0) {   // the last row's logits are penalized already
@@ -1521,9 +1528,10 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
         static thread_local int dtT = 0;
         for (int c = 0; c < NCARD; ++c) {
             float mm = 0, gg = 0, tt = 0;
-            cudaEventElapsedTime(&mm, dte_m0[c], cb_[c]->ev0);
-            cudaEventElapsedTime(&gg, cb_[c]->ev0, dte_g1[c]);
-            cudaEventElapsedTime(&tt, dte_g1[c], cb_[c]->ev1);
+            ck(cudaSetDevice(cb_[c]->dev), "dprof setdevice");
+            ck(cudaEventElapsedTime(&mm, dte_m0[c], cb_[c]->ev0), "dprof event time");
+            ck(cudaEventElapsedTime(&gg, cb_[c]->ev0, dte_g1[c]), "dprof event time");
+            ck(cudaEventElapsedTime(&tt, dte_g1[c], cb_[c]->ev1), "dprof event time");
             dtm[c] += mm; dtg[c] += gg; dtt[c] += tt;
         }
         dtT = T;
