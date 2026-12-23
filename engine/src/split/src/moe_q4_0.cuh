@@ -40,7 +40,12 @@ __global__ void __launch_bounds__(Q40_DN_THREADS) k_moe_down_q40(MoeW w, const J
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
     __shared__ Job jb;
-    __shared__ block_q8_1 hq[MAXT][DN_MAXB];
+    // C2 2026-12-22: hq is only used by the !PRE (n==1) path; the PRE path (production verify,
+    // n>=2) reads g_moe_hq instead. Sizing hq to 1 row for PRE drops static smem from ~9 KB to
+    // ~0.6 KB, so blocks/SM go from 4 (smem-capped, 50% occupancy) to the thread/register cap
+    // (up to 8 = 100%) — more loads in flight for this memory-latency-bound kernel. Arithmetic
+    // untouched (PRE never touches hq): bit-identical by construction.
+    __shared__ block_q8_1 hq[PRE ? 1 : MAXT][DN_MAXB];
     extern __shared__ float dn_part[];   // [TT][Q40_DN_THREADS]
     if (threadIdx.x == 0) jb = jobs[ji];
     __syncthreads();

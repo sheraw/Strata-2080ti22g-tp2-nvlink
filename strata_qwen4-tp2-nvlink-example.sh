@@ -120,6 +120,8 @@ env = {
     # reserve fell back to 512 and QSA split to 1 -> gdn_prompt illegal memory access at 14:04).
     "FNX_PF_QSA_SPLIT": os.environ.get("FNX_PF_QSA_SPLIT", "0"),
     "FNX_ARENA_RESERVE_MIB": os.environ.get("FNX_ARENA_RESERVE_MIB", "2048"),
+    # 2026-12-22: HC calibration loose mode (LT=2) must reach the engine via the config env.
+    "FNX_PF_HCSPLIT_LT": os.environ.get("FNX_PF_HCSPLIT_LT", "1"),
     # 2026-12-19: 共享专家并入 MoE launch（FNX_PF_EXTRA=2，已禁用）与 swiglu 合并（=1）；0 = 原路径。
     "FNX_PF_EXTRA": os.environ.get("FNX_PF_EXTRA", "0"),
 }

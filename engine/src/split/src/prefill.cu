@@ -194,6 +194,17 @@ __global__ void __launch_bounds__(HCM_THREADS) k_hcb_mixinj(const float* __restr
 
 // ---------------------------------------------------------------- routing
 // row t (a warp): top 10 of the NEXP logits (the lower index on a tie), weights the selected softmax renormalized
+// Router weight split (2026-12-22, on top of the basalt-tp2 router-f16 port): W = W_hi + W_lo with
+// W_hi = f16(W), W_lo = f16(W - f32(W_hi)). Two f16 TC GEMMs (f32 accumulate) then reproduce the f32
+// sgemm to ~1e-7 relative, so borderline top-8 routing decisions don't flip the way plain f16 weights do.
+__global__ void k_router_split(const float* __restrict__ w, size_t n, __half* __restrict__ hi, __half* __restrict__ lo) {
+    for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) {
+        const float v = w[e];
+        const __half h = __float2half_rn(v);
+        hi[e] = h;
+        lo[e] = __float2half_rn(v - __half2float(h));
+    }
+}
 __global__ void k_pf_top10(const float* __restrict__ logits, int C, int* __restrict__ topi, float* __restrict__ topw) {
     const int t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (t >= C) return;
@@ -443,6 +454,10 @@ struct Engine::Pf {
     cudaStream_t ag_st = nullptr;        // the swaps' stream (not ring_st: a swap must not queue behind a sum that waits for the other card)
     bool hf16 = false;                   // FNX_PF_HCSPLIT_F16=1: the rows go as f16 (half the bytes); both cards then use f16-rounded `mixed` for every row
     __half* mixhk[Engine::PF_PASS] = {};
+    bool router_f16 = false;             // FNX_PF_ROUTER_F16=1: router logits through the f16 TC GEMM (ported from basalt-tp2, 2026-12-22)
+    __half* router_wh = nullptr;         // [NL][(NEXP+1)*N] f16 router weights W_hi, converted lazily once per layer
+    __half* router_wl = nullptr;         // W_lo = f16(W - f32(W_hi)); the two GEMMs sum back to the f32 sgemm's logits
+    char router_done[NL] = {};           // per-layer conversion flags (the f32->f16 write is idempotent, so pass overlap is safe)
     // with an ExpertCache: a pass's expert tables (device, [NL][NEXP]; pinned copies to build them in) and the copies
     // into stage[l & 1] (on cs) of layer l's experts not in a slot, as many as fit; the rest are read in place
     char* stage[2] = {};
@@ -477,7 +492,7 @@ struct Engine::Pf {
 
 namespace {
 // out[t * ldo + r] = W[r] . X[t] for t < C: W f16 [rows][cols], X f16 [C][cols]
-void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X, int C, float* out, int ldo, cudaStream_t s) {
+void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X, int C, float* out, int ldo, cudaStream_t s, float beta = 0.f) {
     if (std::getenv("FNX_PF_GEMM_LOG")) {   // each shape once (for tools/gemm_bench.cu)
         static std::set<std::tuple<int, int, int, int>> seen;
         if (seen.insert({rows, cols, C, ldo}).second) std::fprintf(stderr, "pf_gemm: rows %d cols %d C %d ldo %d\n", rows, cols, C, ldo);
@@ -490,8 +505,8 @@ void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X
                          CUDA_R_16F, rows, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm f16");
         k_f16_f32<<<grid_for((size_t) rows * C), 256, 0, s>>>(tmp, C, rows, out, ldo);
     } else {
-        const float one = 1.0f, zero = 0.0f;
-        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, cols, &one, W, CUDA_R_16F, cols, X, CUDA_R_16F, cols, &zero, out,
+        const float one = 1.0f;
+        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, cols, &one, W, CUDA_R_16F, cols, X, CUDA_R_16F, cols, &beta, out,
                          CUDA_R_32F, ldo, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm");
     }
 }
@@ -875,9 +890,14 @@ void pf_attn_send(Engine::Pf& p, int set, int g, int C, int r0, int nr, int i, u
 void pf_attn_start(Engine::Pf& p, CardBuf& b, uint16_t* kc, uint16_t* vc, int g, int C, int set, cudaStream_t s) {
     const unsigned seq = p.att_seq[set] = ++p.seq;
     const int n = p.att_pieces;
+    // ported from basalt-tp2 (2026-12-22): union-attention metadata work buffer. Conservative deviation:
+    // gap only ((char*)p.v - (char*)p.k), NOT basalt's gap + C*NKVH*HD*4 — strata's arena layout past p.v
+    // is unverified, and p.k is dead here (attn_prep's k rows were consumed by kv_append), so the writes
+    // stay inside p.k's own allocation.
+    const size_t union_work_bytes = (size_t) ((char*) p.v - (char*) p.k);
     for (int i = 0; i < n; ++i) {
         const int r0 = (int) ((long) C * i / n), r1 = (int) ((long) C * (i + 1) / n);
-        attn_prompt(p.qg, kc, vc, b.pg, p.ctl, p.cells, p.ncells, g, C, r0, r1 - r0, p.apart[set], s);
+        attn_prompt(p.qg, kc, vc, b.pg, p.ctl, p.cells, p.ncells, g, C, r0, r1 - r0, p.apart[set], s, p.k, union_work_bytes);
         ckc(cudaEventRecord(p.ev_piece[i], s), "attn event");
         ckc(cudaStreamWaitEvent(b.st2, p.ev_piece[i], 0), "attn wait piece");
         pf_attn_send(p, set, g, C, r0, r1 - r0, i, seq, b.st2);
@@ -1068,6 +1088,11 @@ void Engine::prefill_alloc() {
         p->inj_a = palloc<float>((size_t) pf_c_ * HC);
         p->inj_f = palloc<float>((size_t) pf_c_ * HC);
         p->moe_q8 = env_flag("FNX_PF_MOE_Q8");
+        p->router_f16 = env_int("FNX_PF_ROUTER_F16", 0) != 0;
+        if (p->router_f16) {
+            p->router_wh = palloc<__half>((size_t) NL * (NEXP + 1) * N);
+            p->router_wl = palloc<__half>((size_t) NL * (NEXP + 1) * N);
+        }
         p->pf_extra = (int) env_int("FNX_PF_EXTRA", 0);
         if (p->pf_extra > 0) p->ms_hsh = palloc<float>((size_t) pf_c_ * TOPK * FF + (size_t) 4096 * FF);
         if (p->pf_extra >= 2) {
@@ -1801,7 +1826,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             ckc(cudaEventRecord(p.ev_rg[j], p.ag_st), "swap done");
         });
     };
-    auto swap_join = [&](CardBuf& b, Pf& p, int j) {
+    auto swap_join = [&](CardBuf& b, Pf& p, int j, bool need_f32 = true) {
         ckc(cudaStreamWaitEvent(b.st, p.ev_ag[j], 0), "swap join");
         if (pf_swap_host_mode()) {
             // the peer wrote its rows into OUR hg_in (device memory on our card); copy them into our mixed/mixhk.
@@ -1816,7 +1841,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             }
         }
         if (p.hf16) {   // every row from the f16 values (own rows too: both cards must hold the same numbers)
-            k_f16_f32<<<grid_for((size_t) C * N), 256, 0, b.st>>>(p.mixhk[j], C, N, p.mixed, N);
+            if (need_f32) k_f16_f32<<<grid_for((size_t) C * N), 256, 0, b.st>>>(p.mixhk[j], C, N, p.mixed, N);
             ckc(cudaMemcpyAsync(p.xh, p.mixhk[j], (size_t) C * N * sizeof(__half), cudaMemcpyDeviceToDevice, b.st), "mixh");
         } else k_f32_f16<<<grid_for((size_t) C * N), 256, 0, b.st>>>(p.mixed, (size_t) C * N, p.xh);
     };
@@ -2032,11 +2057,22 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     gu_e.ep = p.ep_gu + (size_t) l * NEXP, down_e.ep = p.ep_dn + (size_t) l * NEXP;
                     if (j == 0) ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
                 }
-                if (sf) swap_join(b, p, j);
+                if (sf) swap_join(b, p, j, p.moe_q8 || !p.router_f16);
                 else pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, C, s);
                 ffn_step("hc1");
                 if (p.moe_q8) quantize_q8_1(p.mixed, p.xq, N, C, s);   // else xh holds the hc read's f16 of mixed
-                pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
+                if (p.router_f16) {   // ported from basalt-tp2 (2026-12-22) + weight-split compensation:
+                    if (!p.router_done[l]) {   // one f32 -> (W_hi, W_lo) split of this layer's router weights, ever
+                        p.router_done[l] = 1;
+                        const size_t rn = (size_t) (NEXP + 1) * N;
+                        k_router_split<<<(unsigned) std::min<size_t>((rn + 255) / 256, 8192), 256, 0, s>>>(
+                                L.router, rn, p.router_wh + (size_t) l * rn, p.router_wl + (size_t) l * rn);
+                    }
+                    pf_gemm(p, p.router_wh + (size_t) l * (NEXP + 1) * N, NEXP + 1, N, p.xh, C, p.logits, NEXP + 1, s);
+                    pf_gemm(p, p.router_wl + (size_t) l * (NEXP + 1) * N, NEXP + 1, N, p.xh, C, p.logits, NEXP + 1, s, 1.0f);
+                } else {
+                    pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
+                }
                 ffn_step("router");
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
                 ckc(cudaMemsetAsync(p.cnt, 0, NEXP * 4, s), "cnt");

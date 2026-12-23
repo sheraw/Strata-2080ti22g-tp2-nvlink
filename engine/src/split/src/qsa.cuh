@@ -156,66 +156,38 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ q, 
     scores[(size_t) t * max_pools + j] = (uint16_t) (__float_as_uint(s) >> 16);
 }
 
-
-// T > 4 (the lookup windows): the scalar scorer's arithmetic per (row, block), but each thread loads its pooled
-// block ONCE and scores every row of the window with it (the rows of one window share the same page table and
-// prefix). The per-score fmaf order is k_idx_score's (c, k, h), so the uint16 scores are bit-identical; the T rows'
-// queries live in shared memory (T * 4 * 128 floats, 32 KiB at T=16).
-__global__ void __launch_bounds__(256) k_idx_score_rows(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
-                                                        uint16_t* __restrict__ scores, int max_pools, const int* pos0p, int T) {
-    const int j0 = blockIdx.x * 256, p0 = *pos0p;
-    const int nv_max = (p0 + T) / QSA_POOL;
-    if (nv_max <= QSA_TOP || j0 >= nv_max) return;
-    extern __shared__ float qs[];
-    for (int k = threadIdx.x; k < T * QSA_HEADS * QSA_DIM; k += blockDim.x) qs[k] = q[k];
-    __syncthreads();
-    const int j = j0 + threadIdx.x;
-    if (j >= nv_max || j >= max_pools) return;
-    const uint4* kr = reinterpret_cast<const uint4*>(pooled + kvp_block(g, j));
-    uint4 uk[QSA_DIM / 8];
-#pragma unroll
-    for (int c = 0; c < QSA_DIM / 8; ++c) uk[c] = kr[c];
-    const float w = rsqrtf((float) QSA_DIM);
-#pragma unroll 1
-    for (int t = 0; t < T; ++t) {
-        const int nv = (p0 + t + 1) / QSA_POOL;
-        if (nv <= QSA_TOP || j >= nv) continue;
-        const float* qt = qs + t * QSA_HEADS * QSA_DIM;
-        float d[QSA_HEADS] = {};
-#pragma unroll
-        for (int c = 0; c < QSA_DIM / 8; ++c) {
-            const uint4 u = uk[c];
-            const __half2* h2 = reinterpret_cast<const __half2*>(&u);
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const float2 kv = __half22float2(h2[k]);
-                const int dim = c * 8 + 2 * k;
-#pragma unroll
-                for (int h = 0; h < QSA_HEADS; ++h)
-                    d[h] = fmaf(qt[h * QSA_DIM + dim], kv.x, fmaf(qt[h * QSA_DIM + dim + 1], kv.y, d[h]));
-            }
-        }
-        float s = 0.f;
-#pragma unroll
-        for (int h = 0; h < QSA_HEADS; ++h) s += fmaxf(d[h], 0.f) * w;
-        scores[(size_t) t * max_pools + j] = (uint16_t) (__float_as_uint(s) >> 16);
-    }
-}
-
 constexpr int QSC_ROWS = 32, QSC_KEYS = 48, QSC_PPC = 16, QSC_LD = 128 + 8, QSC_SLD = 16 + 4;
-// Decode Tensor-Core scorer (T <= 4, no LaneRows): all T <= 4 queries (<= 16 head rows) fit in a single 16x16 WMMA A-fragment.
+// Decode Tensor-Core scorer (T <= 8, no LaneRows): T <= 4 uses one 16x16 WMMA tile, T = 5..8 uses two 16x16 tiles.
 // Each CTA loads Q once and loops over QSC_DEC_PPC (8) pages of 48 pooled keys, cutting global pooled reads by T*x and
 // coalescing every 128-byte load. Inside a CUDA Graph, blocks past nv_max exit immediately.
+// When peer_scores != nullptr (2 cards over NVLink P2P), card 0 scores [0, mid) and card 1 scores [mid, nv_max),
+// dual-writing each 16-bit score to both local `scores` and `peer_scores` so both cards get the full score vector
+// at half the QSA pooled-key bandwidth.
 constexpr int QSC_DEC_PPC = 8;
+constexpr int QSC_DEC_GRP = QSC_KEYS * QSC_DEC_PPC;
 __global__ void __launch_bounds__(128) k_idx_score_tc_dec(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
-                                                          uint16_t* __restrict__ scores, int max_pools, const int* pos0p, int T) {
+                                                          uint16_t* scores, uint16_t* peer_scores, int max_pools, const int* pos0p,
+                                                          int T, int card) {
     using namespace nvcuda;
-    const int p0 = blockIdx.x * QSC_DEC_PPC, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int nv_max = (*pos0p + T) / QSA_POOL;
-    if (nv_max <= QSA_TOP || p0 * QSC_KEYS >= nv_max) return;
-    __shared__ __align__(16) __half qh[16][QSC_LD];
+    if (nv_max <= QSA_TOP) return;
+    int grp = blockIdx.x;
+    if (peer_scores) {
+        const int mid_grp = nv_max / (2 * QSC_DEC_GRP);
+        if (card == 0) {
+            if (grp >= mid_grp) return;
+        } else {
+            grp += mid_grp;
+        }
+    }
+    const int p0 = grp * QSC_DEC_PPC;
+    if (p0 * QSC_KEYS >= nv_max) return;
+    __shared__ __align__(16) __half qh[32][QSC_LD];
     __shared__ __align__(16) __half kh[QSC_KEYS][QSC_LD];
-    for (int e = tid; e < 16 * QSA_DIM / 4; e += 128) {
+    const int q_rows = T <= 4 ? 16 : 32;
+    const int nrt = T <= 4 ? 1 : 2;
+    for (int e = tid; e < q_rows * QSA_DIM / 4; e += 128) {
         const int r = e / (QSA_DIM / 4), c4 = (e % (QSA_DIM / 4)) * 4;
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
         if (r < T * QSA_HEADS) v = *reinterpret_cast<const float4*>(q + (size_t) r * QSA_DIM + c4);
@@ -234,43 +206,75 @@ __global__ void __launch_bounds__(128) k_idx_score_tc_dec(const float* __restric
             *reinterpret_cast<uint4*>(&kh[k][c8]) = u;
         }
         __syncthreads();
-        wmma::fragment<wmma::accumulator, 16, 16, 16, float> fs;
-        wmma::fill_fragment(fs, 0.f);
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> fs[2];
+        wmma::fill_fragment(fs[0], 0.f);
+        if (nrt > 1) wmma::fill_fragment(fs[1], 0.f);
         if (warp < 3 && j0 + warp * 16 < nv_max) {
 #pragma unroll
             for (int d0 = 0; d0 < QSA_DIM; d0 += 16) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
-                wmma::load_matrix_sync(fa, &qh[0][d0], QSC_LD);
                 wmma::load_matrix_sync(fb, &kh[warp * 16][d0], QSC_LD);
-                wmma::mma_sync(fs, fa, fb, fs);
+#pragma unroll
+                for (int rt = 0; rt < nrt; ++rt) {
+                    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+                    wmma::load_matrix_sync(fa, &qh[rt * 16][d0], QSC_LD);
+                    wmma::mma_sync(fs[rt], fa, fb, fs[rt]);
+                }
             }
         }
         __syncthreads();
         if (warp < 3 && j0 + warp * 16 < nv_max) {
             const int jt = j0 + warp * 16;
             float (*st)[16][QSC_SLD] = reinterpret_cast<float (*)[16][QSC_SLD]>(&kh[0][0]);
-            wmma::store_matrix_sync(&st[warp][0][0], fs, QSC_SLD, wmma::mem_row_major);
-            __syncwarp();
-            for (int e = lane; e < T * 16; e += 32) {
-                const int r = e / 16, c = e % 16, j = jt + c;
-                if (j < max_pools) {
-                    float s = 0.f;
+            for (int rt = 0; rt < nrt; ++rt) {
+                wmma::store_matrix_sync(&st[warp][0][0], fs[rt], QSC_SLD, wmma::mem_row_major);
+                __syncwarp();
+                const int t_base = rt * 4, t_cnt = min(4, T - t_base);
+                for (int e = lane; e < t_cnt * 16; e += 32) {
+                    const int r = e / 16, c = e % 16, j = jt + c;
+                    if (j < max_pools) {
+                        float s = 0.f;
 #pragma unroll
-                    for (int h = 0; h < QSA_HEADS; ++h) s += fmaxf(st[warp][r * QSA_HEADS + h][c], 0.f) * w;
-                    scores[(size_t) r * max_pools + j] = (uint16_t) (__float_as_uint(s) >> 16);
+                        for (int h = 0; h < QSA_HEADS; ++h) s += fmaxf(st[warp][r * QSA_HEADS + h][c], 0.f) * w;
+                        const uint16_t sv = (uint16_t) (__float_as_uint(s) >> 16);
+                        scores[(size_t) (t_base + r) * max_pools + j] = sv;
+                        if (peer_scores) *(volatile uint16_t*) &peer_scores[(size_t) (t_base + r) * max_pools + j] = sv;
+                    }
                 }
+                __syncwarp();
             }
         }
         __syncthreads();
     }
 }
 
-// Multi-block parallel selector for small T (Decode/Verify T <= 4): 32 blocks per row so all 68 SMs work together
+// Synchronize dual-written QSA scores across the two cards (between k_idx_score_tc_dec and k_idx_sel_h1).
+// One slot per (tag & 1, call & 255): main attention uses call = 128 + l (l < 40), draft uses call = 127.
+__global__ void __launch_bounds__(32) k_idx_score_sync(volatile unsigned* my_flags, volatile unsigned* peer_flags,
+                                                       const int* pos0p, int T, const unsigned* tagp, int call, unsigned* err) {
+    if (threadIdx.x != 0) return;
+    const int nv_max = (*pos0p + T) / QSA_POOL;
+    if (nv_max <= QSA_TOP) return;
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int slot = ((int) (tag & 1u)) * 256 + (call & 255);
+    __threadfence_system();
+    peer_flags[slot] = tag;
+    const long long t0 = clock64();
+    while (my_flags[slot] != tag) {
+        if (clock64() - t0 > 4000000000LL) {
+            atomicOr(err, 1u);
+            break;
+        }
+    }
+    __threadfence_system();
+}
+
+// Multi-block parallel selector for small T (Decode/Verify T <= 8): 32 blocks per row so all 68 SMs work together
 // instead of 1-3 blocks sitting on 4% of the GPU (cuts 800K Decode select from 3.32 ms -> 0.47 ms/step).
 constexpr int QSA_SEL_BLKS = 32;
-__device__ unsigned g_qsa_bhist[4 * QSA_SEL_BLKS * 256];
-__device__ unsigned g_qsa_meta[4 * 4];
+__device__ unsigned g_qsa_bhist[8 * QSA_SEL_BLKS * 256];
+__device__ unsigned g_qsa_meta[8 * 4];
+__device__ unsigned g_qsa_bcnt[8 * QSA_SEL_BLKS];
 __global__ void __launch_bounds__(256) k_idx_sel_h1(const uint16_t* __restrict__ scores, int max_pools, const int* pos0p,
                                                     unsigned* __restrict__ bhist) {
     const int t = blockIdx.y, bx = blockIdx.x, tid = threadIdx.x, warp = tid >> 5;
@@ -359,7 +363,7 @@ __global__ void __launch_bounds__(256) k_idx_sel_h2(const uint16_t* __restrict__
 
 __global__ void __launch_bounds__(256) k_idx_sel_pick2(const unsigned* __restrict__ bhist, const int* pos0p, int card,
                                                        int* __restrict__ cells, int* __restrict__ n_cells,
-                                                       unsigned* __restrict__ meta) {
+                                                       unsigned* __restrict__ meta, unsigned* __restrict__ bcnt) {
     const int t = blockIdx.x, tid = threadIdx.x;
     const int p = *pos0p + t, nv = (p + 1) / QSA_POOL, n_tail = (p + 1) % QSA_POOL;
     if (nv <= QSA_TOP) return;
@@ -372,6 +376,7 @@ __global__ void __launch_bounds__(256) k_idx_sel_pick2(const unsigned* __restric
         }
         n_cells[t] = n;
     }
+    if (tid < QSA_SEL_BLKS) bcnt[(size_t) t * QSA_SEL_BLKS + tid] = 0u;
     const unsigned prefix1 = meta[t * 4 + 0], want1 = meta[t * 4 + 1];
     if (want1 == 0) {
         if (tid == 0) { meta[t * 4 + 2] = prefix1; meta[t * 4 + 3] = 0; meta[t * 4 + 0] = 0xff00u; }
@@ -411,15 +416,15 @@ __global__ void __launch_bounds__(256) k_idx_sel_pick2(const unsigned* __restric
     }
 }
 
-__global__ void __launch_bounds__(256) k_idx_sel_emit(const uint16_t* __restrict__ scores, int* __restrict__ cells,
-                                                      int* __restrict__ n_cells, int max_pools, const int* pos0p, int card,
-                                                      const unsigned* __restrict__ meta, const unsigned* __restrict__ bhist) {
+__global__ void __launch_bounds__(256) k_idx_sel_count(const uint16_t* __restrict__ scores, int max_pools, const int* pos0p,
+                                                       int card, const unsigned* __restrict__ meta,
+                                                       const unsigned* __restrict__ bhist, unsigned* __restrict__ bcnt) {
     const int t = blockIdx.y, bx = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int p = *pos0p + t, nv = (p + 1) / QSA_POOL;
     if (nv <= QSA_TOP) return;
     const unsigned mask = meta[t * 4 + 0], thr = meta[t * 4 + 2], want = meta[t * 4 + 3];
     const uint16_t* key = scores + (size_t) t * max_pools;
-    __shared__ unsigned eq_start_s, out_base_s;
+    __shared__ unsigned eq_start_s;
     if (tid == 0) {
         unsigned eq_before = 0;
         if (want > 0) {
@@ -482,8 +487,93 @@ __global__ void __launch_bounds__(256) k_idx_sel_emit(const uint16_t* __restrict
         if (lane < 8) s_ties[lane] = vt;
         if (lane == 7) {
             const int tot_own = s_own[7] + s_ties[7];
-            out_base_s = (unsigned) atomicAdd(&n_cells[t], tot_own * QSA_POOL);
+            bcnt[(size_t) t * QSA_SEL_BLKS + bx] = (unsigned) tot_own;
         }
+    }
+}
+
+// Deterministic ascending emission: prefix-sum the 32 block counts so cells[t] is strictly ascending
+// (independent of SM scheduling order), guaranteeing bitwise-identical k_attn_part across runs and modes.
+__global__ void __launch_bounds__(256) k_idx_sel_emit(const uint16_t* __restrict__ scores, int* __restrict__ cells,
+                                                      int* __restrict__ n_cells, int max_pools, const int* pos0p, int card,
+                                                      const unsigned* __restrict__ meta, const unsigned* __restrict__ bhist,
+                                                      const unsigned* __restrict__ bcnt) {
+    const int t = blockIdx.y, bx = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int p = *pos0p + t, nv = (p + 1) / QSA_POOL;
+    if (nv <= QSA_TOP) return;
+    const unsigned mask = meta[t * 4 + 0], thr = meta[t * 4 + 2], want = meta[t * 4 + 3];
+    const uint16_t* key = scores + (size_t) t * max_pools;
+    __shared__ unsigned eq_start_s, out_base_s;
+    if (tid == 0) {
+        unsigned eq_before = 0;
+        if (want > 0) {
+            const unsigned bin2 = thr & 255u;
+            for (int b = 0; b < bx; ++b) eq_before += bhist[((size_t) t * QSA_SEL_BLKS + b) * 256 + bin2];
+        }
+        eq_start_s = eq_before;
+        const int tail_n = n_cells[t];
+        unsigned own_before = 0;
+        for (int b = 0; b < bx; ++b) own_before += bcnt[(size_t) t * QSA_SEL_BLKS + b];
+        out_base_s = (unsigned) tail_n + own_before * QSA_POOL;
+    }
+    __syncthreads();
+    if (bx == QSA_SEL_BLKS - 1 && tid == 0) {
+        const int tail_n = n_cells[t];
+        unsigned tot_own = 0;
+        for (int b = 0; b < QSA_SEL_BLKS; ++b) tot_own += bcnt[(size_t) t * QSA_SEL_BLKS + b];
+        n_cells[t] = tail_n + (int) tot_own * QSA_POOL;
+    }
+    const int chunk = ((nv + QSA_SEL_BLKS - 1) / QSA_SEL_BLKS + 255) & ~255;
+    const int j0 = min(nv, bx * chunk), j1 = min(nv, j0 + chunk);
+    const int w_chunk = ((j1 - j0 + 7) / 8 + 31) & ~31;
+    const int w_j0 = j0 + warp * w_chunk, w_j1 = min(j1, w_j0 + w_chunk);
+    int w_eq = 0, w_own = 0;
+    for (int j = w_j0 + lane; j < w_j1; j += 32) {
+        const unsigned k = (unsigned) key[j] & mask;
+        if (k == thr) ++w_eq;
+        if (k > thr && kv_card(j) == card) ++w_own;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        w_eq += __shfl_xor_sync(0xffffffffu, w_eq, o);
+        w_own += __shfl_xor_sync(0xffffffffu, w_own, o);
+    }
+    __shared__ int s_eq[8], s_own[8];
+    if (lane == 0) { s_eq[warp] = w_eq; s_own[warp] = w_own; }
+    __syncthreads();
+    if (warp == 0) {
+        int ve = lane < 8 ? s_eq[lane] : 0, vo = lane < 8 ? s_own[lane] : 0;
+        for (int o = 1; o < 8; o <<= 1) {
+            int ae = __shfl_up_sync(0xffffffffu, ve, o), ao = __shfl_up_sync(0xffffffffu, vo, o);
+            if (lane >= o) { ve += ae; vo += ao; }
+        }
+        if (lane < 8) { s_eq[lane] = ve; s_own[lane] = vo; }
+    }
+    __syncthreads();
+    const int w_eq_start = (int) eq_start_s + (warp > 0 ? s_eq[warp - 1] : 0);
+    int eq_acc = w_eq_start, own_ties = 0;
+    for (int jb = w_j0; jb < w_j1; jb += 32) {
+        const int j = jb + lane;
+        const bool is_eq = (j < w_j1) && (((unsigned) key[j] & mask) == thr);
+        const unsigned eq_mask = __ballot_sync(0xffffffffu, is_eq);
+        if (is_eq) {
+            const int idx = __popc(eq_mask & ((1u << lane) - 1));
+            if (eq_acc + idx < (int) want && kv_card(j) == card) ++own_ties;
+        }
+        eq_acc += __popc(eq_mask);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) own_ties += __shfl_xor_sync(0xffffffffu, own_ties, o);
+    __shared__ int s_ties[8];
+    if (lane == 0) s_ties[warp] = own_ties;
+    __syncthreads();
+    if (warp == 0) {
+        int vt = lane < 8 ? s_ties[lane] : 0;
+        for (int o = 1; o < 8; o <<= 1) {
+            int at = __shfl_up_sync(0xffffffffu, vt, o);
+            if (lane >= o) vt += at;
+        }
+        if (lane < 8) s_ties[lane] = vt;
     }
     __syncthreads();
     int out = (int) out_base_s + (warp > 0 ? (s_own[warp - 1] + s_ties[warp - 1]) * QSA_POOL : 0);
@@ -609,6 +699,10 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
         return;
     }
     const uint16_t* key = scores + (size_t) t * max_pools;
+    const uintptr_t kaddr = reinterpret_cast<uintptr_t>(key);
+    const int head_skip = min(nv, (int) (((16u - (unsigned) (kaddr & 15u)) & 15u) >> 1));
+    const int nv8 = (nv - head_skip) / 8;
+    const uint4* key4 = reinterpret_cast<const uint4*>(key + head_skip);
     __shared__ unsigned hist[256];
     __shared__ unsigned prefix_s, want_s;
     unsigned prefix = 0, mask = 0, want = QSA_TOP;   // find the want-th largest among keys matching prefix on mask
@@ -616,17 +710,32 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
     for (int shift = 8; shift >= 0; shift -= 8) {
         for (int b = tid; b < 256; b += QSA_SEL_THREADS) hist[b] = 0;
         __syncthreads();
-        for (int j0 = 0; j0 < nv; j0 += QSA_SEL_THREADS) {
-            const int j = j0 + tid;
-            const unsigned k = j < nv ? (unsigned) key[j] : 0u;
-            const bool in = j < nv && (k & mask) == prefix;
-            const unsigned bin = in ? (k >> shift) & 255u : 256u;
+        if (tid < head_skip) {
+            const unsigned k = (unsigned) key[tid];
+            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+        }
+        for (int i0 = 0; i0 < nv8; i0 += QSA_SEL_THREADS) {
+            const int i = i0 + tid;
+            const uint4 u = i < nv8 ? key4[i] : make_uint4(0, 0, 0, 0);
+            const unsigned v[8] = {
+                u.x & 0xffffu, u.x >> 16, u.y & 0xffffu, u.y >> 16,
+                u.z & 0xffffu, u.z >> 16, u.w & 0xffffu, u.w >> 16
+            };
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const bool in = (i < nv8) && ((v[e] & mask) == prefix);
+                const unsigned bin = in ? ((v[e] >> shift) & 255u) : 256u;
 #if FNX_HIP
-            const unsigned peers = (unsigned) __match_any_sync(0xffffffffull, bin);   // HIP wants a 64-bit mask (wave32: the high half is empty)
+                const unsigned peers = (unsigned) __match_any_sync(0xffffffffull, bin);   // HIP wants a 64-bit mask (wave32: the high half is empty)
 #else
-            const unsigned peers = __match_any_sync(0xffffffffu, bin);
+                const unsigned peers = __match_any_sync(0xffffffffu, bin);
 #endif
-            if (in && (tid & 31) == __ffs(peers) - 1) atomicAdd(&hist[bin], (unsigned) __popc(peers));
+                if (in && (tid & 31) == __ffs(peers) - 1) atomicAdd(&hist[bin], (unsigned) __popc(peers));
+            }
+        }
+        for (int j = head_skip + nv8 * 8 + tid; j < nv; j += QSA_SEL_THREADS) {
+            const unsigned k = (unsigned) key[j];
+            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
         }
         __syncthreads();
         if (tid < 32) {   // the highest bin b > 0 where the count from 255 down reaches want, else 0; acc: the count above b
@@ -672,61 +781,88 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
     constexpr int n_warps = QSA_SEL_THREADS / 32;
     const int w_chunk = ((nv + n_warps - 1) / n_warps + 31) & ~31;
     const int w_j0 = warp * w_chunk, w_j1 = min(nv, w_j0 + w_chunk);
-    int n_gt = 0, n_eq = 0;
-    for (int j = w_j0 + lane; j < w_j1; j += 32) {
+    int w_j_v0 = w_j0;
+    if (w_j_v0 < w_j1) {
+        const int rem = (w_j_v0 - head_skip) & 7;
+        if (rem) w_j_v0 = min(w_j1, w_j_v0 + (8 - rem));
+    }
+    const int w_j_v1 = max(w_j_v0, w_j_v0 + ((w_j1 - w_j_v0) & ~7));
+    int n_eq = 0, w_own = 0, w_p = 0;
+    for (int j = w_j0 + lane; j < w_j_v0; j += 32) {
         const unsigned k = (unsigned) key[j] & mask;
-        n_gt += k > thr;
-        n_eq += k == thr;
+        n_eq += (k == thr);
+        if (k > thr) {
+            if (kv_card(j) == card) ++w_own;
+            else if (peer_cells) ++w_p;
+        }
+    }
+    for (int j = w_j_v0 + lane * 8; j + 8 <= w_j_v1; j += 256) {
+        const uint4 u = *reinterpret_cast<const uint4*>(key + j);
+        const unsigned v[8] = {
+            u.x & 0xffffu, u.x >> 16, u.y & 0xffffu, u.y >> 16,
+            u.z & 0xffffu, u.z >> 16, u.w & 0xffffu, u.w >> 16
+        };
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const unsigned k = v[e] & mask;
+            n_eq += (k == thr);
+            if (k > thr) {
+                if (kv_card(j + e) == card) ++w_own;
+                else if (peer_cells) ++w_p;
+            }
+        }
+    }
+    for (int j = w_j_v1 + lane; j < w_j1; j += 32) {
+        const unsigned k = (unsigned) key[j] & mask;
+        n_eq += (k == thr);
+        if (k > thr) {
+            if (kv_card(j) == card) ++w_own;
+            else if (peer_cells) ++w_p;
+        }
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        n_gt += __shfl_xor_sync(0xffffffffu, n_gt, o);
         n_eq += __shfl_xor_sync(0xffffffffu, n_eq, o);
+        w_own += __shfl_xor_sync(0xffffffffu, w_own, o);
+        w_p += __shfl_xor_sync(0xffffffffu, w_p, o);
     }
-    __shared__ int s_gt[n_warps], s_eq[n_warps];
+    __shared__ int s_gt[n_warps], s_eq[n_warps], s_neq[n_warps], s_wown[n_warps], s_wp[n_warps];
     if (lane == 0) {
-        s_gt[warp] = n_gt;
         s_eq[warp] = n_eq;
+        s_neq[warp] = n_eq;
+        s_wown[warp] = w_own;
+        s_wp[warp] = w_p;
     }
     __syncthreads();
     if (warp == 0) {
-        int vg = s_gt[lane], ve = s_eq[lane];
+        int ve = s_eq[lane];
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int ag = __shfl_up_sync(0xffffffffu, vg, o), ae = __shfl_up_sync(0xffffffffu, ve, o);
-            if (lane >= o) { vg += ag; ve += ae; }
+            const int ae = __shfl_up_sync(0xffffffffu, ve, o);
+            if (lane >= o) ve += ae;
         }
-        s_gt[lane] = vg;
         s_eq[lane] = ve;
     }
     __syncthreads();
     // which blocks of the warp chunk are taken (ties: the first `want` by index), then how many this card owns (and peer)
     const int w_eq_start = warp > 0 ? s_eq[warp - 1] : 0;
     int own = 0, p_own = 0;
-    {
+    if (want > 0 && s_neq[warp] > 0 && w_eq_start < (int) want) {
         int eq_acc = w_eq_start;
         for (int j0 = w_j0; j0 < w_j1; j0 += 32) {
             const int j = j0 + lane;
-            bool take = false, is_eq = false;
-            if (j < w_j1) {
-                const unsigned k = (unsigned) key[j] & mask;
-                take = k > thr;
-                is_eq = (k == thr);
-            }
+            const bool is_eq = (j < w_j1) && (((unsigned) key[j] & mask) == thr);
 #if FNX_HIP
             const unsigned eq_mask = (unsigned) __ballot_sync(0xffffffffull, is_eq);
 #else
             const unsigned eq_mask = __ballot_sync(0xffffffffu, is_eq);
 #endif
-            if (is_eq) {
-                const int idx_in_eq = __popc(eq_mask & ((1u << lane) - 1));
-                take = (eq_acc + idx_in_eq) < (int) want;
-            }
-            eq_acc += __popc(eq_mask);
-            if (take) {
+            if (is_eq && (eq_acc + __popc(eq_mask & ((1u << lane) - 1))) < (int) want) {
                 if (kv_card(j) == card) ++own;
                 else if (peer_cells) ++p_own;
             }
+            eq_acc += __popc(eq_mask);
+            if (eq_acc >= (int) want) break;
         }
     }
 #pragma unroll
@@ -735,8 +871,8 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
         p_own += __shfl_xor_sync(0xffffffffu, p_own, o);
     }
     if (lane == 0) {
-        s_gt[warp] = own;
-        s_eq[warp] = p_own;
+        s_gt[warp] = s_wown[warp] + own;
+        s_eq[warp] = s_wp[warp] + p_own;
     }
     __syncthreads();
     if (warp == 0) {
@@ -756,46 +892,68 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const uint16_t* 
     int* prow = peer_cells ? peer_cells + (size_t) t * QSA_MAXSEL : nullptr;
     {
         int eq_acc = w_eq_start;
-        for (int j0 = w_j0; j0 < w_j1; j0 += 32) {
-            const int j = j0 + lane;
-            bool take = false, is_eq = false;
-            if (j < w_j1) {
-                const unsigned k = (unsigned) key[j] & mask;
-                take = k > thr;
-                is_eq = (k == thr);
-            }
+        const bool need_eq = (want > 0 && s_neq[warp] > 0 && w_eq_start < (int) want);
+        auto emit_scalar = [&](int a, int b) {
+            for (int j0 = a; j0 < b; j0 += 32) {
+                const int j = j0 + lane;
+                bool take = false, is_eq = false;
+                if (j < b) {
+                    const unsigned k = (unsigned) __ldg(key + j) & mask;
+                    take = k > thr;
+                    is_eq = (k == thr);
+                }
+                if (need_eq) {
 #if FNX_HIP
-            const unsigned eq_mask = (unsigned) __ballot_sync(0xffffffffull, is_eq);
+                    const unsigned eq_mask = (unsigned) __ballot_sync(0xffffffffull, is_eq);
 #else
-            const unsigned eq_mask = __ballot_sync(0xffffffffu, is_eq);
+                    const unsigned eq_mask = __ballot_sync(0xffffffffu, is_eq);
 #endif
-            if (is_eq) {
-                const int idx_in_eq = __popc(eq_mask & ((1u << lane) - 1));
-                take = (eq_acc + idx_in_eq) < (int) want;
-            }
-            eq_acc += __popc(eq_mask);
-            const bool is_own = take && kv_card(j) == card;
-            const bool is_peer = take && prow && kv_card(j) != card;
+                    if (is_eq) {
+                        const int idx_in_eq = __popc(eq_mask & ((1u << lane) - 1));
+                        take = (eq_acc + idx_in_eq) < (int) want;
+                    }
+                    eq_acc += __popc(eq_mask);
+                }
+                const bool is_own = take && kv_card(j) == card;
+                const bool is_peer = take && prow && kv_card(j) != card;
 #if FNX_HIP
-            const unsigned m_own = (unsigned) __ballot_sync(0xffffffffull, is_own);
-            const unsigned m_peer = (unsigned) __ballot_sync(0xffffffffull, is_peer);
+                const unsigned m_own = (unsigned) __ballot_sync(0xffffffffull, is_own);
+                const unsigned m_peer = (unsigned) __ballot_sync(0xffffffffull, is_peer);
 #else
-            const unsigned m_own = __ballot_sync(0xffffffffu, is_own);
-            const unsigned m_peer = __ballot_sync(0xffffffffu, is_peer);
+                const unsigned m_own = __ballot_sync(0xffffffffu, is_own);
+                const unsigned m_peer = __ballot_sync(0xffffffffu, is_peer);
 #endif
-            if (is_own) {
-                const int pos = out + __popc(m_own & ((1u << lane) - 1));
+                if (is_own) {
+                    const int pos = out + __popc(m_own & ((1u << lane) - 1));
 #pragma unroll
-                for (int m = 0; m < QSA_POOL; ++m) row[pos * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
-            }
-            if (is_peer) {
-                const int ppos = p_out + __popc(m_peer & ((1u << lane) - 1));
+                    for (int m = 0; m < QSA_POOL; ++m) row[pos * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
+                }
+                if (is_peer) {
+                    const int ppos = p_out + __popc(m_peer & ((1u << lane) - 1));
 #pragma unroll
-                for (int m = 0; m < QSA_POOL; ++m) prow[ppos * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
+                    for (int m = 0; m < QSA_POOL; ++m) prow[ppos * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
+                }
+                out += __popc(m_own);
+                p_out += __popc(m_peer);
             }
-            out += __popc(m_own);
-            p_out += __popc(m_peer);
+        };
+        emit_scalar(w_j0, w_j_v0);
+        int jv = w_j_v0;
+        for (; jv + 256 <= w_j_v1; jv += 256) {
+            const uint4 u = __ldg(reinterpret_cast<const uint4*>(key + jv + lane * 8));
+            const unsigned v[8] = {
+                u.x & 0xffffu, u.x >> 16, u.y & 0xffffu, u.y >> 16,
+                u.z & 0xffffu, u.z >> 16, u.w & 0xffffu, u.w >> 16
+            };
+            bool any = false;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const unsigned k = v[e] & mask;
+                if (k > thr || (need_eq && k == thr)) any = true;
+            }
+            if (__any_sync(0xffffffffu, any)) emit_scalar(jv, jv + 256);
         }
+        emit_scalar(jv, w_j1);
     }
     if (warp == n_warps - 1 && lane == 0) {   // the last warp's `out` is the card's total selected-block count
         int n = out * QSA_POOL;

@@ -234,9 +234,6 @@ void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, uint16
 // the same with the decode path's scores (qsa's), for a batched window's T rows of their own lanes (lr)
 void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, uint16_t* scores, int* cells, int* n_cells, int max_pools,
                       const LaneRows& lr, int T, int card, void* st);
-void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
-         uint16_t* pooled, const KvPages& g, float* q, uint16_t* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
-         Rope base, int card, void* st);
 // the merge of the cards' attention partials: this card's receive slots ([2 sets][NCARD - 1 steps][ATT_ROWS][ATT_OWN heads][HD + 2] fp32
 // words) and the next card's
 struct AttRing {
@@ -246,8 +243,18 @@ struct AttRing {
     void* peer_in[NCARD] = {};   // every card's `in` (the one-hop merge pushes each owner its partials: set when the engine links the cards)
     bool onehop = false;         // NCARD > 2: the partials go to their owners in one hop instead of NCARD - 1
     unsigned* err = nullptr;
+    // Two-card NVLink P2P decode QSA score sharding (ported from basalt-tp2, 2026-12-22): card c scores half of the
+    // visible pooled keys and dual-writes each 16-bit score to its own qsa_scores and peer_scores[1 - c], then waits
+    // on qsa_flag; the peer's scores land in this card's buffer, so selection reads one complete score array.
+    uint16_t* peer_scores[NCARD] = {};
+    unsigned* qsa_flag = nullptr;
+    unsigned* peer_qsa_flag[NCARD] = {};
 };
 size_t att_ring_words();
+size_t qsa_flag_words();
+void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
+         uint16_t* pooled, const KvPages& g, float* q, uint16_t* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
+         Rope base, int card, void* st, const AttRing* ar = nullptr, const unsigned* tag = nullptr, int call = 0);
 int attn_rows();   // the most rows one attn call takes
 // attention over this card's positions (the K/V cache split by position: block j on card j % NCARD, local index
 // (j / NCARD) * 4 + p % 4), every head (qg: [T][NQH][q | gate]); cells/n_cells: QSA's selection as this card's local
@@ -268,7 +275,7 @@ void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, 
 // card + 2, ...) and gates them into out ([C][NQH / NCARD][HD])
 size_t attn_prompt_block_floats(int C);   // one block of part (one slot of recv)
 void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells, const int* n_cells,
-                 int card, int C, int r0, int T, float* part, void* st);   // rows r0 .. r0 + T - 1 of the C
+                 int card, int C, int r0, int T, float* part, void* st, void* work = nullptr, size_t work_bytes = 0);   // rows r0 .. r0 + T - 1 of the C
 void attn_prompt_merge(const float* own, const float* recv, const float* qg, float* out, int C, int card, void* st);
 // the rows of the window's positions this card owns (block j on card j % NCARD) = k/v (both KV heads) rounded to f16, or
 // quantized to int8 (g.q8)
