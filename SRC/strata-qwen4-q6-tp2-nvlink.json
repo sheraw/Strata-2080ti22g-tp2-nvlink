@@ -26,7 +26,9 @@
     "FNX_MTP_EXPERTS": "q4_0",
     "FNX_EXPERT_PROFILE": "/mnt/models/qwen4-tp2/expert-profile-q4lite-uniform-raw.bin",
     "FNX_PF_QSA_SPLIT": "1",
-    "FNX_ARENA_RESERVE_MIB": "2048"
+    "FNX_ARENA_RESERVE_MIB": "512",
+    "FNX_PF_HCSPLIT_LT": "2",
+    "FNX_PF_EXTRA": "0"
   },
   "cwd": "/home/garcia/strata-build/hicaonmb-src",
   "tokenizer": "/mnt/models/qwen4-tp2/tokenizer",
@@ -40,7 +42,7 @@
   "gpus_asked": true,
   "drafting": "mtp",
   "reasoning_loop_recovery": "recover",
-  "reasoning_budget_tokens": 32768,
+  "reasoning_budget_tokens": 16384,
   "vision": {
     "exe": "/home/garcia/WorkBuddy/strata-test/Strata/build-vision-cuda/bin/strata-vision",
     "mmproj": "/mnt/models/qwen4-tp2/Qwen4-35B-A3B-mmproj-F16.gguf",

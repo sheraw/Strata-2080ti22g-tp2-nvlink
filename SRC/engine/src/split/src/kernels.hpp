@@ -29,6 +29,19 @@ struct Job {
 #endif
 constexpr int PF_JOB = FNX_PF_JOB;
 static_assert(PF_JOB == 64 || PF_JOB == 128, "PF_JOB: 64 or 128");
+// FNX_PF_SH_MOE: the shared expert's rows in the routed MoE launches (see moe_mma.cuh / k_moe_mma).
+struct ScSh {
+    int on, ffs, ntok, rtiles, ntr, m;
+    const uint16_t* x;      // gate|up input: xh [ntok][N] f16 bits
+    const uint16_t* wf;     // gate|up weights as f16 bits [m][N] (k_q8s_f16 of the Q8S shared gate|up)
+    const int8_t* wq;       // down weights: Q8S q [m][ffs]
+    const uint16_t* wd;     // down weights: Q8S d [m][ffs/32]
+    const int8_t* tq;       // down input: the q8_1 twin int8 values [ntok][ffs]
+    const float* td;        // down input: twin scales [ntok][ffs/32]
+    float* out;             // [ntok][m] (shg for gate|up, sh_down_out for down)
+    int ncols;              // gate|up: N; down: ffs
+};
+struct ShGrid { ScSh s; };
 struct BigJob {
     int w;
     int n;
@@ -221,9 +234,6 @@ void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, uint16
 // the same with the decode path's scores (qsa's), for a batched window's T rows of their own lanes (lr)
 void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, uint16_t* scores, int* cells, int* n_cells, int max_pools,
                       const LaneRows& lr, int T, int card, void* st);
-void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
-         uint16_t* pooled, const KvPages& g, float* q, uint16_t* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
-         Rope base, int card, void* st);
 // the merge of the cards' attention partials: this card's receive slots ([2 sets][NCARD - 1 steps][ATT_ROWS][ATT_OWN heads][HD + 2] fp32
 // words) and the next card's
 struct AttRing {
@@ -233,8 +243,18 @@ struct AttRing {
     void* peer_in[NCARD] = {};   // every card's `in` (the one-hop merge pushes each owner its partials: set when the engine links the cards)
     bool onehop = false;         // NCARD > 2: the partials go to their owners in one hop instead of NCARD - 1
     unsigned* err = nullptr;
+    // Two-card NVLink P2P decode QSA score sharding (ported from basalt-tp2, 2026-12-22): card c scores half of the
+    // visible pooled keys and dual-writes each 16-bit score to its own qsa_scores and peer_scores[1 - c], then waits
+    // on qsa_flag; the peer's scores land in this card's buffer, so selection reads one complete score array.
+    uint16_t* peer_scores[NCARD] = {};
+    unsigned* qsa_flag = nullptr;
+    unsigned* peer_qsa_flag[NCARD] = {};
 };
 size_t att_ring_words();
+size_t qsa_flag_words();
+void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
+         uint16_t* pooled, const KvPages& g, float* q, uint16_t* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
+         Rope base, int card, void* st, const AttRing* ar = nullptr, const unsigned* tag = nullptr, int call = 0);
 int attn_rows();   // the most rows one attn call takes
 // attention over this card's positions (the K/V cache split by position: block j on card j % NCARD, local index
 // (j / NCARD) * 4 + p % 4), every head (qg: [T][NQH][q | gate]); cells/n_cells: QSA's selection as this card's local
@@ -255,7 +275,7 @@ void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, 
 // card + 2, ...) and gates them into out ([C][NQH / NCARD][HD])
 size_t attn_prompt_block_floats(int C);   // one block of part (one slot of recv)
 void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells, const int* n_cells,
-                 int card, int C, int r0, int T, float* part, void* st);   // rows r0 .. r0 + T - 1 of the C
+                 int card, int C, int r0, int T, float* part, void* st, void* work = nullptr, size_t work_bytes = 0);   // rows r0 .. r0 + T - 1 of the C
 void attn_prompt_merge(const float* own, const float* recv, const float* qg, float* out, int C, int card, void* st);
 // the rows of the window's positions this card owns (block j on card j % NCARD) = k/v (both KV heads) rounded to f16, or
 // quantized to int8 (g.q8)
@@ -300,9 +320,9 @@ void moe_gate_up_big(const DW& A, size_t sa, const BigJob* jobs, const int* njob
 void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const float* gu, float* part, void* st);
 // the routed experts on the tensor cores (moe_mma.cuh): gate|up from f16 activation rows [token][N]; down from h16, the
 // f16 swiglu rows [pair][ff] that swiglu_h16 writes from gate|up's output
-void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st);
+void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st, const void* shg = nullptr);
 void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st);
-void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st);
+void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st, const void* shg = nullptr);
 // a decode window's layer with an ExpertCache (model.hpp): the experts router_route's plan listed copied in from RAM to
 // their new slots by a grid of the SMs (wide 16-byte reads; the MoE kernels' own reads over the link are latency-bound).
 // With jobs, the plan runs here first, a launch of its own (when router_route did not plan)

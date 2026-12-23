@@ -123,6 +123,8 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     focused_recovery_prompt,
     listen_problem,
     reasoning_repeat_coverage,
+    normalized_repeat_coverage,
+    LOOP_NORM_COVERAGE,
     rttime_limit_note,
     write_temporary,
 )
@@ -1742,6 +1744,15 @@ class StrataEngine:
                     if colon and offered.isdigit() and accepted.isdigit():
                         self.last["drafts_offered"] = (self.last.get("drafts_offered") or 0) + int(offered)
                         self.last["drafts_accepted"] = (self.last.get("drafts_accepted") or 0) + int(accepted)
+            if not any(t.startswith("drafts=") for t in f[5:]) and len(f) >= 8 \
+                    and f[5].isdigit() and f[6].isdigit():
+                # 2026-12-22: the sfnx (TP2 split) engine's BDONE carries its draft counters positionally
+                # (`BDONE <slot> <produced> <finish> <ms> <accepted> <offered> <rounds>`, sfnx.cpp finish_slot),
+                # unlike upstream generate.cpp's key=value `drafts=<offered>:<accepted>`. Without this the batch
+                # slots' requests always answered draft_n / draft_n_accepted = 0 while the engine did draft
+                # (its stderr says "drafts N of M"); the solo DONE line was parsed positionally already.
+                self.last["drafts_accepted"] = (self.last.get("drafts_accepted") or 0) + int(f[5])
+                self.last["drafts_offered"] = (self.last.get("drafts_offered") or 0) + int(f[6])
 
     def _raise_if_fatal_gpu(self, line: str) -> None:
         """#4350: the engine's ERR line "fatal GPU error: ..." means it is ending (its GPU context is gone).  The request in flight fails
@@ -6409,6 +6420,25 @@ class Service:
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
                                     repeat_coverage = reasoning_repeat_coverage(reasoning_text)
+                                    # #728 follow-up (2026-12-20): a re-computation loop keeps the structure but
+                                    # changes the numbers, so the literal 12-gram view is blind to it: also look at
+                                    # the same passages with digit runs normalized.  STRATA_LOOP_DEBUG prints every
+                                    # check's (lit, norm) so a near-miss can be seen in the log.
+                                    loop_debug = bool(os.environ.get("STRATA_LOOP_DEBUG"))
+                                    norm_coverage = normalized_repeat_coverage(reasoning_text) \
+                                        if (repeat_coverage < LOOP_COVERAGE or loop_debug) else 0.0
+                                    if loop_debug:
+                                        print(f"[strata] loop check {n} tok: lit={repeat_coverage:.3f} "
+                                              f"norm={norm_coverage:.3f}", flush=True)
+                                    if repeat_coverage < LOOP_COVERAGE:
+                                        if norm_coverage >= LOOP_NORM_COVERAGE:
+                                            repeat_coverage = norm_coverage
+                                        else:
+                                            # the 12-gram view is blind to a number-only difference too: when its
+                                            # coverage is already half-way and the normalized view is not zero,
+                                            # treat it as a loop
+                                            if repeat_coverage >= LOOP_COVERAGE * 0.5 and norm_coverage >= 0.10:
+                                                repeat_coverage = max(repeat_coverage, norm_coverage)
                                     if repeat_coverage >= LOOP_COVERAGE:
                                         if self.reasoning_loop_recovery == "stop":
                                             looped = True        # #728: end the reply here, as for a repeated token

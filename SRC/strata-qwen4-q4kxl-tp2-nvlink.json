@@ -2,13 +2,13 @@
   "exe": "/home/garcia/strata-build/build-hicaonmb-split2/src/split/strata-split-2",
   "args": [
     "--native",
-    "/mnt/models/qwen4-tp2/split-native-q4kxl-q8ple.gguf",
+    "/home/garcia/models-tmp/split-native-q4kxl-q8ple.gguf",
     "--mtp",
     "/mnt/models/qwen4-tp2/mtp-bf16/rt-lr288-v2",
     "--max-context",
     "1048576",
     "--spec",
-    "2",
+    "4",
     "--lookup",
     "15",
     "--conversation-cache-mib",
@@ -26,11 +26,12 @@
     "FNX_MTP_EXPERTS": "q4_0",
     "FNX_EXPERT_PROFILE": "/mnt/models/qwen4-tp2/expert-profile-q4lite-uniform-raw.bin",
     "FNX_PF_QSA_SPLIT": "1",
-    "FNX_ARENA_RESERVE_MIB": "2048"
+    "FNX_ARENA_RESERVE_MIB": "2048",
+    "FNX_PF_EXTRA": "0"
   },
   "cwd": "/home/garcia/strata-build/hicaonmb-src",
   "tokenizer": "/mnt/models/qwen4-tp2/tokenizer",
-  "model_name": "qwen4-35b-a3b-iq4nl-tp2-nvlink",
+  "model_name": "qwen4-35b-a3b-q4kxl-tp2-nvlink",
   "log": "/home/garcia/strata-build/hicaonmb-src/strata-qwen4-q4kxl-tp2-nvlink.log",
   "port": 8096,
   "gpu": [
@@ -39,10 +40,12 @@
   ],
   "gpus_asked": true,
   "drafting": "mtp",
+  "reasoning_loop_recovery": "recover",
+  "reasoning_budget_tokens": 16384,
   "vision": {
     "exe": "/home/garcia/WorkBuddy/strata-test/Strata/build-vision-cuda/bin/strata-vision",
     "mmproj": "/mnt/models/qwen4-tp2/Qwen4-35B-A3B-mmproj-F16.gguf",
-    "model": "/mnt/models/qwen4-tp2/split-native-q4kxl-q8ple.gguf",
+    "model": "/home/garcia/models-tmp/split-native-q4kxl-q8ple.gguf",
     "gpu": false
   }
 }

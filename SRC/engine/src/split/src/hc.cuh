@@ -49,9 +49,9 @@ struct HcArgs {
     float* td = nullptr;
 };
 
-__device__ __forceinline__ float rprime(const HcArgs& a, int t, int c, int i) {
+__device__ __forceinline__ float rprime(const HcArgs& a, int t, int c, int i, const float* s2 = nullptr) {
     float r = a.R[(size_t) t * D + c * N + i];
-    if (a.bo) r = fmaf(a.bo[(size_t) t * N + i], 2.0f * sigm(a.inj_prev[t * HC + c] / (float) HC), r);
+    if (a.bo) r = fmaf(a.bo[(size_t) t * N + i], s2 ? s2[t * HC + c] : 2.0f * sigm(a.inj_prev[t * HC + c] / (float) HC), r);
     return r;
 }
 
@@ -113,7 +113,7 @@ template <int T> struct HcUp {
 // WALK: the grid is short of H_BLOCKS and each block takes the shares vb = blockIdx.x + k * gridDim.x in turn; else
 // vb = blockIdx.x alone, without the loops (the walk costs a register over the 79 of 80 SMs' form, and a stack slot at
 // T = 15)
-template <int T, bool ONE, bool WALK>
+template <int T, bool ONE, bool WALK, bool S2 = true>
 __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     static_assert(sizeof(HcUp<T>) <= sizeof(float) * T * H_SL && LR % 16 == 0, "the up part's arrays inside xs, aligned");
     __shared__ __align__(16) float xs[T][H_SL];
@@ -128,6 +128,14 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     auto& gs = up.gs;
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
     const unsigned grid = WALK ? gridDim.x : (unsigned) H_BLOCKS;
+    // S2 (C2 2026-12-22, bench-gated bit-identical): 2*sigm(inj_prev[t*HC+c]/HC) depends only on
+    // (token, stream) — hoist the T*HC expf out of the per-column/per-item rprime calls (down:
+    // T*H_SL sigm per block, up: ~T*HC*H_UPC/768 per item). hc -3.25% at T=5 2bar, -6.15% at T=1.
+    __shared__ float s2[T][HC];
+    if constexpr (S2) {
+        if (a.inj_prev && t < T * HC) s2[t / HC][t % HC] = 2.0f * sigm(a.inj_prev[t] / (float) HC);
+        __syncthreads();
+    }
     // ---------------- down, for each of the block's shares vb
     int vb = blockIdx.x;
     do {
@@ -142,7 +150,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         if (t < H_SL) {
             const float wn = a.w_norm[col0 + t];
 #pragma unroll
-            for (int k = 0; k < T; ++k) r[k] = rprime(a, k, c, i0 + t);
+            for (int k = 0; k < T; ++k) r[k] = rprime(a, k, c, i0 + t, S2 ? &s2[0][0] : nullptr);
 #pragma unroll
             for (int k = 0; k < T; ++k) xs[k][t] = r[k] * wn;
         }
@@ -349,7 +357,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     const int b = vb;
     for (int e = t; e < T * HC * H_UPC; e += H_DT) {
         const int col = e % H_UPC, cc = (e / H_UPC) % HC, k = e / (H_UPC * HC), dc = b * H_UPC + col;
-        const float rv = rprime(a, k, cc, dc);
+        const float rv = rprime(a, k, cc, dc, S2 ? &s2[0][0] : nullptr);
         if (a.bo) a.R[(size_t) k * D + cc * N + dc] = rv;
         gs[k][cc][col] = sigm(gs[k][cc][col]) * (rv * a.w_norm[cc * N + dc] * rs[k][cc]);
     }

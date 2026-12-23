@@ -200,6 +200,7 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_mmvq(const char* __restrict__ 
 #include "moe.cuh"
 #include "moe_q4k.cuh"
 #include "moe_q6k.cuh"
+#include "moe_q4_0.cuh"
 
 // ---------------------------------------------------------------- f32 matrix x vectors (router, alpha / beta, gates)
 // y[t][row] = W[row] . x[t]: a warp per row (WPR = 1) or a block per row (WPR = 4 warps, the columns split), n = N
@@ -1359,7 +1360,7 @@ void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, 
 
 void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
          uint16_t* pooled, const KvPages& g, float* q, uint16_t* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
-         Rope base, int card, void* st) {
+         Rope base, int card, void* st, const AttRing* ar, const unsigned* tag, int call) {
     cudaStream_t s = (cudaStream_t) st;
     if (wq) qsa_proj(wq, wk, x, y, T, st);
     __half* r = reinterpret_cast<__half*>(ring);
@@ -1375,26 +1376,52 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
     }
 #if !FNX_HIP
     static const int dec_qsa = (int) env_int("FNX_DEC_QSA", 3);   // bit 0: tc_dec scorer, bit 1: multi-blk select
-    if (T > 4) {
-        // lookup windows: the rows share the pooled blocks; one load per block, scores bit-identical to k_idx_score
-        const size_t qs_bytes = (size_t) T * QSA_HEADS * QSA_DIM * sizeof(float);
-        k_idx_score_rows<<<(max_pools + 255) / 256, 256, qs_bytes, s>>>(q, pl, g, scores, max_pools, pos0, T);
-    } else if (T <= 4 && (dec_qsa & 1)) {
+    // QSA decode score sharding (ported from basalt-tp2, 2026-12-22). Default OFF here: measured net-zero on
+    // strata (relay21: ON==OFF to 0.7%, outputs identical — the scorer is only ~1.5ms of an ~18ms round), while
+    // basalt gains +10-16% from it. No measured benefit, no reason to carry the cross-card sync in production;
+    // FNX_DEC_QSA_SHARD=1 re-enables it (QSA-MARK/QSA-FIRED markers via FNX_QSA_MARK=1).
+    static const bool qsa_shard = env_int("FNX_DEC_QSA_SHARD", 0) != 0;
+    if (T <= 8 && (dec_qsa & 1)) {
         const int np = (max_pools + QSC_KEYS - 1) / QSC_KEYS;
-        k_idx_score_tc_dec<<<(np + QSC_DEC_PPC - 1) / QSC_DEC_PPC, 128, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
+        const int full_blks = (np + QSC_DEC_PPC - 1) / QSC_DEC_PPC;
+        const bool shard = qsa_shard && NCARD == 2 && ar && ar->qsa_flag && ar->peer_scores[1 - card] && tag;
+        static const bool qmark = std::getenv("FNX_QSA_MARK") != nullptr;
+        if (qmark) {
+            static bool once = false;
+            if (!once) {
+                once = true;
+                fprintf(stderr, "QSA-MARK: dec_qsa=%d shard_env=%d NCARD=%d ar=%p qsa_flag=%p peer_scores=%p tag=%p T=%d max_pools=%d card=%d\n",
+                        dec_qsa, (int) qsa_shard, NCARD, (const void*) ar,
+                        ar ? (const void*) ar->qsa_flag : (void*) 1,
+                        ar ? (const void*) ar->peer_scores[1 - card] : (void*) 1,
+                        (const void*) tag, T, max_pools, card);
+            }
+        }
+        if (shard) {
+            const int half_blks = full_blks / 2 + 1;
+            static bool fired = false;
+            if (qmark && !fired) { fired = true; fprintf(stderr, "QSA-FIRED: half_blks=%d\n", half_blks); }
+            k_idx_score_tc_dec<<<half_blks, 128, 0, s>>>(q, pl, g, scores, ar->peer_scores[1 - card], max_pools, pos0, T, card);
+            k_idx_score_sync<<<1, 32, 0, s>>>(ar->qsa_flag, ar->peer_qsa_flag[1 - card], pos0, T, tag, call, ar->err);
+        } else {
+            k_idx_score_tc_dec<<<full_blks, 128, 0, s>>>(q, pl, g, scores, nullptr, max_pools, pos0, T, card);
+        }
     } else {
         k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, LaneRows{});
     }
-    if (T <= 4 && (dec_qsa & 2)) {
+    if (T <= 8 && (dec_qsa & 2)) {
         unsigned* d_bhist = nullptr;
         unsigned* d_meta = nullptr;
+        unsigned* d_bcnt = nullptr;
         cudaGetSymbolAddress((void**) &d_bhist, g_qsa_bhist);
         cudaGetSymbolAddress((void**) &d_meta, g_qsa_meta);
+        cudaGetSymbolAddress((void**) &d_bcnt, g_qsa_bcnt);
         k_idx_sel_h1<<<dim3(QSA_SEL_BLKS, T), 256, 0, s>>>(scores, max_pools, pos0, d_bhist);
         k_idx_sel_pick1<<<T, 256, 0, s>>>(d_bhist, pos0, n_cells, d_meta);
         k_idx_sel_h2<<<dim3(QSA_SEL_BLKS, T), 256, 0, s>>>(scores, max_pools, pos0, d_meta, d_bhist);
-        k_idx_sel_pick2<<<T, 256, 0, s>>>(d_bhist, pos0, card, cells, n_cells, d_meta);
-        k_idx_sel_emit<<<dim3(QSA_SEL_BLKS, T), 256, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, d_meta, d_bhist);
+        k_idx_sel_pick2<<<T, 256, 0, s>>>(d_bhist, pos0, card, cells, n_cells, d_meta, d_bcnt);
+        k_idx_sel_count<<<dim3(QSA_SEL_BLKS, T), 256, 0, s>>>(scores, max_pools, pos0, card, d_meta, d_bhist, d_bcnt);
+        k_idx_sel_emit<<<dim3(QSA_SEL_BLKS, T), 256, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, d_meta, d_bhist, d_bcnt);
     } else {
         k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
     }
@@ -1408,6 +1435,7 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
 
 size_t attn_scratch_floats(int) { return (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2) + (size_t) ATT_ROWS * NQH * (HD + 2); }
 size_t att_ring_words() { return (size_t) 2 * (NCARD - 1) * ATT_ROWS * ATT_OWN * (HD + 2); }
+size_t qsa_flag_words() { return 2 * 256; }
 int attn_rows() { return ATT_ROWS; }
 int kv_rows_per_card(int n_ctx) { return (n_ctx / 4 + NCARD - 1) / NCARD * 4 + 4; }
 
@@ -1453,13 +1481,52 @@ void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned*
 size_t attn_prompt_block_floats(int C) { return (size_t) C * ATT_OWN * AP_W; }
 
 void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells,
-                 const int* n_cells, int card, int C, int r0, int T, float* part, void* st) {
+                 const int* n_cells, int card, int C, int r0, int T, float* part, void* st, void* work, size_t work_bytes) {
     if (T == 0) return;   // an empty half of a one-row chunk
 #if !FNX_HIP && FNX_ARCH >= 75
     // FNX_PFX_ATTN_I8: the INT8 tensor-core kernel (attn_prompt_i8.cuh) on int8 K/V pages, on by default on NVIDIA sm_80+ for the IQ3_S-type files and off for the others (UD-Q4_K_XL lost agent-A8 and A10 with it); FNX_PFX_ATTN_I8=0/1 overrides; HIP keeps the f16 kernel
     static const int i8_env = (int) env_int("FNX_PFX_ATTN_I8", -1);
     const bool i8 = i8_env >= 0 ? i8_env != 0 : (FNX_ARCH >= 80 && attn_i8_default());
+#if FNX_ARCH < 80
+    static const bool umark = std::getenv("FNX_UNION_MARK") != nullptr;
+    if (umark) {
+        static bool once = false;
+        if (!once) {
+            once = true;
+            fprintf(stderr, "UNION-MARK: i8=%d gq8=%d i8_env=%d AI_G=%d work_bytes=%zu\n",
+                    (int) i8, (int) g.q8, i8_env, AI_G, work_bytes);
+        }
+    }
+#endif
     if (i8 && g.q8) {
+#if FNX_ARCH < 80
+        // ported from basalt-tp2 (2026-12-22): Turing QSA 8-token block-union FP16 HMMA prompt attention
+        if (i8_env != 2 && AI_G == 8 && work && work_bytes >= 64 * 1024) {
+            const int u_cap = AU_TGRP * QSA_MAXSEL;
+            const size_t per_grp = (size_t) u_cap * 5 + 16;
+            const int max_grp = (int) (work_bytes / per_grp);
+            if (max_grp >= 1) {
+                const int max_rows = max_grp * AU_TGRP;
+                for (int off = 0; off < T; off += max_rows) {
+                    const int sr0 = r0 + off, sT = std::min(max_rows, T - off);
+                    const int ngrp = (sT + AU_TGRP - 1) / AU_TGRP;
+                    int* u_cells = reinterpret_cast<int*>(work);
+                    uint8_t* u_masks = reinterpret_cast<uint8_t*>(u_cells + (size_t) ngrp * u_cap);
+                    uintptr_t p_cnt = (reinterpret_cast<uintptr_t>(u_masks + (size_t) ngrp * u_cap) + 15u) & ~uintptr_t(15u);
+                    int* u_counts = reinterpret_cast<int*>(p_cnt);
+                    k_qsa_build_union<<<ngrp, 256, 0, (cudaStream_t) st>>>(
+                        cells, QSA_MAXSEL, n_cells, pos0, card, sr0, sT, u_cells, u_masks, u_counts, u_cap);
+                    k_pf_attn_union_hmma<<<dim3(ngrp, NKVH), 128, 0, (cudaStream_t) st>>>(
+                        qg, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), g,
+                        u_cells, u_masks, u_counts, u_cap, C, sr0, sT, part);
+                }
+                static bool fired = false;
+                if (umark && !fired) { fired = true; fprintf(stderr, "UNION-FIRED: max_grp=%d T=%d\n", max_grp, T); }
+                ck_launch("attn_prompt (hmma union)");
+                return;
+            }
+        }
+#endif
         static bool attr[64] = {};
         int dev = 0;
         cudaGetDevice(&dev);
@@ -2203,7 +2270,12 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
             else gu_q6k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
             break;  // 2026-12-17 Q6 特化：gate|up 走专用 kernel（moe_q6k.cuh），down 仍走通用路径
         case T_Q5_1: moe_launch<T_Q5_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_Q4_0: moe_launch<T_Q4_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+        case T_Q4_0: {   // 2026-12-21 Q4_0 down 特化（moe_q4_0.cuh）; STRATA_Q40_DOWN=0 falls back to the generic path (A/B)
+            static const bool q40_off = [] { const char* v = std::getenv("STRATA_Q40_DOWN"); return v != nullptr && v[0] == '0'; }();
+            if (down && !q40_off) down_q40_launch(T, w, jobs, njobs, njobs_max, in, (float*) out, s);
+            else moe_launch<T_Q4_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T);
+            break;
+        }
         case T_Q8_0: moe_launch<T_Q8_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_IQ4_NL: moe_launch<T_IQ4_NL>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_IQ4_XS: moe_launch<T_IQ4_XS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
@@ -2372,7 +2444,13 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
         if (T > 8) q8s_launch<4, SEG, 128, 4>(g, rows, cols, yq, T, s);   // probe-q8s: rows >= 8192, T > 8 (same bits)
         else
 #endif
-        q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+        // C2 2026-12-22 (bench_q8s, production qkv shape 2560 rows / cols 2048 / twin SPLIT, T=1-5,
+        // bit-identical to the old form on every config swept): R=4 leaves 80 blocks (~1.2/SM) at
+        // decode row counts; R=2 at 128 threads / TC=8 gives 320 blocks and measured -20..-23% at
+        // T=1 and T=5. Rows >= 4096 keeps the old form: activation L2 traffic grows with rows x
+        // warps there (R=1 measured +55% at T=5), and the old form is already provisioned.
+        if (rows >= 4096) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+        else q8s_launch<2, SEG, 128, 8>(g, rows, cols, yq, T, s);
     } else {
 #if FNX_27B
         // up to 4 rows by the window (the 27B's windows, bin/s27_run S27_BENCH=1: 1 row 19.4 -> 18.3 ms, 4 rows
@@ -2396,7 +2474,12 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
         if (rows >= 8192) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
 #endif
         else if (rows >= 4096) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
-        else q8s_launch<1, SEG>(g, rows, cols, yq, T, s);
+        // C2 2026-12-22 (bench_q8s_nseg, production dense shape rows=2048 / twin SPLIT=true, bit-identical
+        // on every config swept): R=1 is best at T<=2 but costs -9..-17% vs R=2 at T>=3/5 (activation L2
+        // traffic grows with T x warps). The T>8 probe path above already learned this (R2/TC8 for
+        // rows<4096); this brings the decode window range (T<=8) in line. wo/gdn_out ride on it.
+        else if (T <= 2) q8s_launch<1, SEG>(g, rows, cols, yq, T, s);
+        else q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
     }
     ck_launch("q8s_gemv");
 }

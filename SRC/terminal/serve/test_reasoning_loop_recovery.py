@@ -2,7 +2,7 @@
 import threading
 import unittest
 from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
-                          reasoning_repeat_coverage, focused_recovery_prompt)
+                          reasoning_repeat_coverage, normalized_repeat_coverage, focused_recovery_prompt)
 
 
 class Tokenizer(ByteTokenizer):
@@ -133,6 +133,53 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(events[-1][1]['finish'], 'length')
         self.assertLess(events[-1][1]['completion_tokens'], 5000)
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
+
+
+    def test_recomputation_loop_with_changed_numbers(self):
+        """2026-12-20: same structure, fresh numbers (block recounting) - 12-gram coverage stays 0, the
+        number-normalized coverage sees it, and `recover` restarts with the low-effort instruction."""
+        import random
+        rng = random.Random(3)
+        lines = []
+        for b in range(500):
+            lines.append(f"Now I recount segment {b % 8}: it should be {rng.randint(1, 3)} blocks, about "
+                         f"{rng.randint(200, 400)} entries, that brings total to {rng.randint(800, 3000)} according "
+                         f"to my {rng.randint(2, 6)} earlier runs and I keep checking.")
+            if b % 5 == 0:
+                lines.append("Wait, I need to be careful. Let me count the blocks in the text again, checking "
+                             "each instance one by one and comparing with previous result.")
+        mine = ' '.join(lines)
+        # the literal 12-gram view is blind to the number-only difference (the fixtures are word-diverse
+        # enough in the real log; here the 12-gram view sees the phrase skeleton, so only the normalized
+        # view is asserted - its threshold is what the server's recovery branch checks)
+        self.assertGreaterEqual(normalized_repeat_coverage(mine), 0.25)
+        engine = RecordingEngine(self.tok, [mine, 'Verified.\n</think>\nComplete solution.'])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = "recover"
+        events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+
+    def test_serial_counting_without_pattern_stays_clean(self):
+        """A genuine enumeration may not be cut: distinct lines, no repeated structure."""
+        counted = ' '.join(f"{i} tickets handled, queue {i % 7} empty" for i in range(3000))
+        self.assertEqual(normalized_repeat_coverage(counted), 0)
+
+    def test_short_template_effort_line_is_swapped_too(self):
+        """2026-12-20: this fork's template writes 'Reasoning effort is set to high.', not the long xhigh
+        sentence; without the fallback the recovery splice returned None and #728 never fired in production."""
+        ids = self.tok.encode('<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n'
+            '<|im_start|>user\nCount the entries<|im_end|>\n'
+            '<|im_start|>assistant\n<think>\n', parse_special=True)
+        generated = self.tok.encode('thinking...', parse_special=False)
+        prompt = focused_recovery_prompt(self.tok, ids, generated)
+        self.assertIsNotNone(prompt)
+        text = self.tok.decode(prompt)
+        self.assertIn('Reasoning effort is set to low.', text)
+        self.assertNotIn('Reasoning effort is set to high.', text)
+        self.assertIn('Count the entries', text)
+        self.assertEqual(prompt[-len(generated):], generated)
 
     def test_disabled_is_one_pass(self):
         engine, events = self.run_case(False)

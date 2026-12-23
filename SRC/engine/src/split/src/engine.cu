@@ -332,6 +332,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->att_ring.in = hxalloc<unsigned long long>(att_ring_words());
 #endif
         b->att_ring.err = b->ring.err;
+#if FNX_HIP || !FNX_HOSTRING
+        if (NCARD == 2 && peer_on && (peer_parts & 2))
+            b->att_ring.qsa_flag = (unsigned*) pxalloc(qsa_flag_words() * sizeof(unsigned));
+#endif
         cb_.push_back(b);
     }
     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
@@ -347,6 +351,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         for (int d = 0; d < NCARD; ++d) {
             cb_[c]->ring.peer_in[d] = cb_[d]->ring.in;
             cb_[c]->att_ring.peer_in[d] = cb_[d]->att_ring.in;
+            cb_[c]->att_ring.peer_scores[d] = cb_[d]->qsa_scores;
+            cb_[c]->att_ring.peer_qsa_flag[d] = cb_[d]->att_ring.qsa_flag;
         }
         // one hop for the window sums and the attention merge on 3 or more cards (FNX_ONEHOP=0: the rings); the mailboxes live in the ring's buffers
         // FNX_ONEHOP=2 (screen): the one-hop sum on two cards too (each card adds the two fp16-rounded addends in fp32: one host round trip instead of two; the sums differ in the last bits)
@@ -510,6 +516,7 @@ void Engine::clear_rings() {
         ck(cudaMemset(b.ring.in, 0, ring_in_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.ring.ag, 0, ring_ag_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.att_ring.in, 0, att_ring_words() * sizeof(unsigned long long)), "ring clear");
+        if (b.att_ring.qsa_flag) ck(cudaMemset(b.att_ring.qsa_flag, 0, qsa_flag_words() * sizeof(unsigned)), "qsa flag clear");
         if (!pf_.empty()) pf_clear_ring(c);
     }
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "ring clear sync"); }
@@ -967,7 +974,8 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
     OPT_BEGIN("qsa");
     if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
     qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
-        b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
+        b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st, &b.att_ring,
+        (const unsigned*) (ctl + 1), call);
     OPT_END();
     OPT_BEGIN("attn_qkv");
     if (!qkv_segs(L, b.xq, b.qg, b.k, b.v, T, b.st)) {
