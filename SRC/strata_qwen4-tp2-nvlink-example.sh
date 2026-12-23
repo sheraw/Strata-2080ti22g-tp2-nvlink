@@ -128,7 +128,9 @@ env = {
 
 # 2026-12-20: 路由延时测量开关透传（opt-in；未设置时与生产完全一致）。
 # 注意 FNX_EAGER 在引擎侧是「非空即生效」（getenv() != nullptr），所以这里显式过滤空串和 0。
-for _k in ("FNX_OP_TIME", "FNX_EAGER", "FNX_PF_TIMING", "FNX_PF_BREAKDOWN", "FNX_OP_TIME_W"):
+# 2026-12-23: FNX_PF_ROUTER_F16 加入透传（prefill router W_hi/W_lo 双 f16 GEMM，~1e-7 相对精度；
+# 引擎默认 0=关；A/B 时在 unit env 设 1，接线本身不改变生产行为）
+for _k in ("FNX_OP_TIME", "FNX_EAGER", "FNX_PF_TIMING", "FNX_PF_BREAKDOWN", "FNX_OP_TIME_W", "FNX_PF_ROUTER_F16"):
     _v = os.environ.get(_k)
     if _v not in (None, "", "0"):
         env[_k] = _v
