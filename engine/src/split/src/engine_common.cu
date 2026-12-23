@@ -1423,6 +1423,11 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     if (pos0 < 0 || pos0 + T > max_ctx_) throw std::runtime_error("draft: cells out of the context");
     ensure_pages(pos0 + T);
     if (!h_.mtp_emb) throw std::runtime_error("draft: mtp_attach first");
+    // 2026-12-23: FNX_DRAFT_TIME=1 — three-interval GPU timing of a draft call (memcpys | mtp graph | top_tokens),
+    // complementing sfnx.cpp's FNX_DECODE_STATS round breakdown (verify/draft/commit/host-rest). Pure measurement:
+    // events never take part in the computation, and with the env unset the only cost is this bool check.
+    static const bool dt_on = fnx::env_int("FNX_DRAFT_TIME", 0) != 0;
+    static thread_local cudaEvent_t dte_m0[NCARD] = {}, dte_g1[NCARD] = {};
     const auto t0 = std::chrono::steady_clock::now();
     // the tokens' embeddings (Q8_0 rows of the main table; the token after row t sits at cell pos0 + t + 1)
     for (int t = 0; t < T; ++t) embed_token(tokens[t], pos0 + t + 1, h_.mtp_emb + (size_t) t * N);
@@ -1466,6 +1471,11 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     }
     on_cards([&](int c) {
         CardBuf& b = *cb_[c];
+        if (dt_on) {
+            if (!dte_m0[c]) cudaEventCreate(&dte_m0[c]);
+            if (!dte_g1[c]) cudaEventCreate(&dte_g1[c]);
+            cudaEventRecord(dte_m0[c], b.st);
+        }
         ck(cudaMemcpyAsync(b.mtp_src, src[c], (size_t) T * ROW_W * 4, cudaMemcpyDeviceToDevice, b.st), "draft source rows");
         ck(cudaMemcpyAsync(b.mtp_emb, h_.mtp_emb, (size_t) T * N * 4, cudaMemcpyHostToDevice, b.st), "draft embeddings");
         ck(cudaMemcpyAsync(b.mtp_ctl, h_.mtp_ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "draft ctl");
@@ -1474,6 +1484,7 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
         if (pen_k[c]) ck(cudaMemcpyAsync(b.mtp_pen_par, h_.mtp_pen_par, 3 * 4, cudaMemcpyHostToDevice, b.st), "draft penalties");
         ck(cudaEventRecord(b.ev0, b.st), "event");
         ck(cudaGraphLaunch(b.mtp_graphs[T].exec, b.st), "graph launch");
+        if (dt_on) cudaEventRecord(dte_g1[c], b.st);
         const MtpCard& mc = mtp_->cards[c];
         const int nv = mc.dv1 - mc.dv0, last = MTP_HEAD_EVERY_ROW ? T - 1 : 0;   // the last row's head row
         if (cands && nv > 0) {   // the last row's logits are penalized already
@@ -1502,6 +1513,28 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
         gpu_ms = std::max(gpu_ms, ms);
     }
     last_draft_gpu_ms = gpu_ms;
+    if (dt_on) {
+        // mem = the draft memcpys before ev0; graph = mtp_graphs (whole MTP layer: 2x hc_read, attention, ffn_half,
+        // ring_sum, head dense, penalize, argmax); top = top_tokens over the card's draft-vocab slice.
+        static thread_local long dtn = 0;
+        static thread_local double dtm[NCARD] = {}, dtg[NCARD] = {}, dtt[NCARD] = {};
+        static thread_local int dtT = 0;
+        for (int c = 0; c < NCARD; ++c) {
+            float mm = 0, gg = 0, tt = 0;
+            cudaEventElapsedTime(&mm, dte_m0[c], cb_[c]->ev0);
+            cudaEventElapsedTime(&gg, cb_[c]->ev0, dte_g1[c]);
+            cudaEventElapsedTime(&tt, dte_g1[c], cb_[c]->ev1);
+            dtm[c] += mm; dtg[c] += gg; dtt[c] += tt;
+        }
+        dtT = T;
+        if (++dtn % 128 == 0) {
+            std::fprintf(stderr, "sfnx: draft time (T=%d, n=%ld, mean ms/call):", dtT, dtn);
+            for (int c = 0; c < NCARD; ++c)
+                std::fprintf(stderr, " card%d: mem %.3f graph %.3f top %.3f |", c,
+                             dtm[c] / (double) dtn, dtg[c] / (double) dtn, dtt[c] / (double) dtn);
+            std::fprintf(stderr, "\n");
+        }
+    }
     if (const char* e = window_error(err, true)) throw std::runtime_error(std::string("draft: ") + e);
     int best = 0;
     for (int c = 1; c < NCARD; ++c)
