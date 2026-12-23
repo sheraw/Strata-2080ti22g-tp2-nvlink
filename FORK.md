@@ -8,8 +8,8 @@
 | 上游 | `github.com/hicaonmb/Strata-2080ti22g-tp2`（源码快照；接手时该检出目录无 `.git`，commit 未知，以 `SRC/` 为准） |
 | 更上游 | `github.com/johnfink8/sfnx`（split 引擎，MIT，John Fink）→ `github.com/Niko1221/Strata`（MIT，Niko1221 and the Strata contributors） |
 | 上游引擎版本 | sfnx 0.1.70 lineage（`split/src/strata-split-2`） |
-| 本 fork 搭建日期 | 2026-12-14 · **最后更新 2026-12-23**（含 12-15 QSA 竞态修复、12-16 PP 行与内核优化、12-17 Q6 原生特化、12-21~23 Q4_0 kernel 与 QSA union/shard 移植） |
-| 状态 | 生产可用（`strata start` 一键、开机自启、1M 上下文、视觉可用） |
+| 本 fork 搭建日期 | 2026-12-14 · **最后更新 2026-12-23**（含 12-15 QSA 竞态修复、12-16 PP 行与内核优化、12-17 Q6 原生特化、12-21~23 Q4_0 kernel 与 QSA union/shard 移植；200W 生产基线见 `BENCH.md` §10） |
+| 状态 | 生产可用（`strata start` 一键、开机自启、1M 上下文、视觉可用；**200W 功耗墙基线 12-23**：prefill 8K/32K/128K = 3,707/4,318/4,240 tok/s，decode ~205–216 tok/s，加载 26.6 s，`BENCH.md` §10） |
 
 ## 相对上游的改动（全部在本仓库内，可与上游重新合并）
 

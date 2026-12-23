@@ -1,10 +1,10 @@
-# 性能基线（2026-12-14 实测；§8 = 12-15/12-16 更新；§9 = 12-17 Q6 原生生产基线）
+# 性能基线（2026-12-14 实测；§8 = 12-15/12-16 更新；§9 = 12-17 Q6 原生生产基线；§10 = 12-23 200W 功耗墙基线）
 
 环境：2 × RTX 2080 Ti 22 GB（NVLink NV1），2 × E5-2696 v3，125.7 GB RAM，内核 6.18.48，CUDA 12.9。
 引擎：`hicaonmb-src/build-hicaonmb-split2/src/split/strata-split-2`（85,817,320 B）。
 模型：`split-native-iq4nl-q8ple.gguf`（40 GB = IQ4_NL 主干 21.58 GB + Q8_0 PLE 20.27 GiB）。
 
-> ⚠ §1~§8 是 iq4nl/q4kxl 时代的历史基线；**当前生产基线 = §9（2026-12-17 q6natd 档，150W）**。
+> ⚠ §1~§8 是 iq4nl/q4kxl 时代的历史基线；§9 是 150W 口径；**当前生产基线 = §10（2026-12-23 q6natd 档，200W 功耗墙）**。
 
 ---
 
@@ -236,3 +236,55 @@ decode 与旧 250W 口径持平略好（无需解锁功耗墙）；prefill 比 q
 
 ⚠ §8.3「150W 下 QSA_SPLIT=1 净负」的结论基于 12-15 的 q4kxl 引擎；12-17 引擎（qkv_segs 等）之后，
 **QSA_SPLIT=1 @150W 即当前生产基线**（本节数字都在该配置下测得）。如需复核对比，用 tp2_bench.py 重测。
+
+---
+
+## 10. 2026-12-23 200W 功耗墙生产基线（12-21~23 内核同步后重测）
+
+生产档 = 当前 `strata-tp2.service` unit（q6natd q8ple / spec2 / lookup15 / batch2 / MTP draft 专家 q4_0 /
+`FNX_PF_QSA_SPLIT=1` / `FNX_ARENA_RESERVE_MIB=512` / `FNX_PF_HCSPLIT_LT=2` / conv-cache 16 GiB / budget 16384）。
+引擎 = 12-22 17:24 构建（103,699,424 B），含 12-21~23 工作：Q4_0 down kernel + fused-prefill、prompt expert
+stage 定尺寸、QSA block-union FP16 HMMA + shard ring、router-f16 vec port、HC s2 校准（回放：
+`patches/split-q40-qsaunion-20261223.patch`）。**功耗墙 200W**（§9 为 150W）。
+口径与 §9.2 完全相同（tp2_bench 冷 prompt+nonce、count-up 任务、服务器自报 + sfnx 行）；污染检查 **7/7**。
+接力日志：`strata-test/tp2-forensics/relay-200w-1223-0845.log`。
+
+### 10.1 加载与显存（08:47 实启）
+
+| 项 | 值 |
+|---|---|
+| 加载 | **26.6 s**（引擎自报；systemctl start 墙钟 32.3 s） |
+| arena 后显存余量 | card0 924 / card1 510 MiB |
+| KV pool | int8，1,445,184 positions free（reserve 512；§9 为 1,220,544 @ reserve 2048） |
+| 运行时显存占用 | 21,307 / 21,697 MiB |
+
+加载快于 §9.1（39.6 s）主因页缓存命中（模型本周持续在用），非功耗墙效应；KV pool 变大来自 reserve 2048→512。
+prefill 期间双卡贴墙：采样 gpu0 180~212 W / gpu1 183~198 W，空闲回落 54~80 W。
+
+### 10.2 tp2_bench 重测（08:47~08:49）
+
+| prompt | prefill | decode（128 tok） |
+|---|---|---|
+| 2K | 2,874 tok/s¹ | 205.7 tok/s |
+| 8K | **3,707 tok/s** | 215.7 tok/s |
+| 32K | **4,318 tok/s** | 213.0 tok/s |
+| 128K | **4,240 tok/s** | 210.8 tok/s |
+
+¹ 引擎长时间空闲后的首个请求（时钟爬升/冷路径），属离群值；口径以 8K 及以上为准（同 §9.2）。
+
+decode 长文（32K prompt、900 tok 目标）：**209.4 tok/s**（14.18 ms/轮；900 tok / 303 轮）。
+后两跑因任务 EOS 在 292 tok 提前停止（212.3 / 210.8 tok/s，13.89~13.99 ms/轮）——count-up 提前停是任务
+固有方差，速率口径不受影响。接受率 97~98%（597/610、84/86、193/197）同 §9.2：count-up 高度可预测，
+真实文本接受率仍是 §3 的 47~52%，真实文本 decode 会低于本表——但跨期对比口径相同。
+
+### 10.3 与 150W（§9）对照
+
+| 口径 | decode | prefill 32K / 128K | 加载 | 功耗 |
+|---|---|---|---|---|
+| 12-17 q6natd·150W（§9） | 207~220 | 3,171~3,517 / 3,547 | 39.6 s | 150W 生产 |
+| **12-23 q6natd·200W（本节）** | **205~216** | **4,318 / 4,240** | **26.6 s** | **200W 现生产** |
+
+- **prefill 150→200W：32K +23~36%、128K +20%、8K +17%**（prefill 计算受限，随功耗墙直接扩展）
+- **decode 基本持平**（205~216 vs 207~220，噪声区间内）——decode 受显存带宽约束，提功耗墙收益小
+- ⚠ 归因注意：本节 = 200W + 12-21~23 新内核，§9 = 150W + 12-17 内核；prefill 提升不能拆分到单一因素。
+  需要单因素归因时补测「新内核 @150W」对照组（tp2_bench.py 同口径即可）。
