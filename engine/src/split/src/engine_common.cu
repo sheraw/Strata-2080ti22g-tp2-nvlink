@@ -1427,7 +1427,10 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     // complementing sfnx.cpp's FNX_DECODE_STATS round breakdown (verify/draft/commit/host-rest). Pure measurement:
     // events never take part in the computation, and with the env unset the only cost is this bool check.
     static const bool dt_on = fnx::env_int("FNX_DRAFT_TIME", 0) != 0;
-    static thread_local cudaEvent_t dte_m0[NCARD] = {}, dte_g1[NCARD] = {};
+    // plain static, NOT thread_local: on_cards runs f(1..N-1) on pool worker threads while the readback below
+    // runs on the calling thread — a thread_local slot array would be null where it is read (the 10:20 death).
+    // Each card's slot is only ever created by that card's worker and the pool serializes on_cards, so no race.
+    static cudaEvent_t dte_m0[NCARD] = {}, dte_g1[NCARD] = {};
     const auto t0 = std::chrono::steady_clock::now();
     // the tokens' embeddings (Q8_0 rows of the main table; the token after row t sits at cell pos0 + t + 1)
     for (int t = 0; t < T; ++t) embed_token(tokens[t], pos0 + t + 1, h_.mtp_emb + (size_t) t * N);
@@ -1523,9 +1526,9 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     if (dt_on) {
         // mem = the draft memcpys before ev0; graph = mtp_graphs (whole MTP layer: 2x hc_read, attention, ffn_half,
         // ring_sum, head dense, penalize, argmax); top = top_tokens over the card's draft-vocab slice.
-        static thread_local long dtn = 0;
-        static thread_local double dtm[NCARD] = {}, dtg[NCARD] = {}, dtt[NCARD] = {};
-        static thread_local int dtT = 0;
+        static long dtn = 0;
+        static double dtm[NCARD] = {}, dtg[NCARD] = {}, dtt[NCARD] = {};
+        static int dtT = 0;
         for (int c = 0; c < NCARD; ++c) {
             float mm = 0, gg = 0, tt = 0;
             ck(cudaSetDevice(cb_[c]->dev), "dprof setdevice");
