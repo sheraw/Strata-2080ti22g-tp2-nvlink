@@ -414,7 +414,13 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
     // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
-    constexpr double ROUND_MS = 11.2, DRAFT_ROW_MS = 1.3, DRAFT_CALL_MS = 0.65, DECAY = 0.97;
+    // 2026-12-24: the cost model was Q4 lab (2026-10-25); Q6 measurements say a round is 13.7-14.5 ms and a draft
+    // call's card0 graph critical path is ~1.2 ms (overthink/bw-audit-q6-20261223.md), i.e. DRAFT_CALL_MS was ~2x low
+    // and long chains looked cheaper than they are. Env-tunable now; defaults unchanged (old behaviour).
+    static const double ROUND_MS = env_num("FNX_ADAPT_ROUND_MS", 11.2);
+    static const double DRAFT_ROW_MS = env_num("FNX_ADAPT_ROW_MS", 1.3);
+    static const double DRAFT_CALL_MS = env_num("FNX_ADAPT_CALL_MS", 0.65);
+    constexpr double DECAY = 0.97;
     std::vector<double> tried(MAXT, 1.0), stood(MAXT, 0.7);   // a prior of 70% at every position
     auto chain_len = [&](double call_ms) {
         int best = K_;
