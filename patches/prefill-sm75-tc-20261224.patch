@@ -1,0 +1,213 @@
+diff --git a/engine/src/split/CMakeLists.txt b/engine/src/split/CMakeLists.txt
+index 99a4692f0..a0c259af7 100644
+--- a/engine/src/split/CMakeLists.txt
++++ b/engine/src/split/CMakeLists.txt
+@@ -19,6 +19,7 @@ set(STRATA_SPLIT_CARDS "2" CACHE STRING "card counts strata-split is built for (
+ set(STRATA_SPLIT_MODEL "fnx" CACHE STRING "model geometry strata-split is built for (fnx, q4lite)")
+ set(STRATA_SPLIT_ARCH "" CACHE STRING "compute capability strata-split is built for (e.g. 86)")
+ set(STRATA_SPLIT_PF_JOB "64" CACHE STRING "rows of one expert per prompt-path job: 64 (default) or 128")
++option(STRATA_SPLIT_MOE1688 "sm_75 routed-expert prompt MMA via m16n8k8.f16 (default ON; 2026-12-23 A/B 32K +5.5%)" ON)
+ option(STRATA_SPLIT_HOSTRING "exchange sums through host memory instead of GPU P2P" ON)
+ if(STRATA_SPLIT_HOSTRING)
+   set(_fnx_hostring 1)
+@@ -155,6 +156,8 @@ foreach(_n ${STRATA_SPLIT_CARDS})
+   target_include_directories(${_t} PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
+   target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_Q4LITE=${_fnx_q4lite} FNX_HOSTRING=${_fnx_hostring} FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
+                              FNX_DIR="${_sp}")
++  # only moe_mma.cu sees the flag, so toggling it recompiles that one object (the kernel is in its own TU)
++  set_source_files_properties(${_sp}/src/moe_mma.cu PROPERTIES COMPILE_DEFINITIONS "FNX_MOE_MMA1688=$<BOOL:${STRATA_SPLIT_MOE1688}>")
+   target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+   set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+                         CXX_STANDARD 17)
+diff --git a/engine/src/split/src/moe_mma.cuh b/engine/src/split/src/moe_mma.cuh
+index 5acfb8960..f26a23819 100644
+--- a/engine/src/split/src/moe_mma.cuh
++++ b/engine/src/split/src/moe_mma.cuh
+@@ -10,6 +10,9 @@
+ // shapes (tools/moe_mma_bench, 4,096 tokens) this takes gate|up 3.4 ms and down 2.2 ms per layer and card, against
+ // 4.8 and 4.0 ms for 8 warps of 16-row tiles at 128 columns.
+ #include <mma.h>   // HIP: src/hip/mma.h (gfx12 WMMA)
++#ifndef FNX_MOE_MMA1688
++#define FNX_MOE_MMA1688 0
++#endif
+ 
+ namespace {
+ 
+@@ -344,6 +347,17 @@ __device__ __forceinline__ void mma_884(float (&d)[8], unsigned a0, unsigned a1,
+ }
+ #endif
+ 
++#if FNX_MOE_MMA1688 && !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
++// Turing m16n8k8.f16: 16 weight rows x 8 tokens x 8 k (4x the work of m8n8k4 per instruction; the GDN prompt scan's arm).
++// Lane (g = lane >> 2, t = lane & 3): a0/a1 = (row g, k 2t..2t+1) and (row g + 8, same k); b0 = (k 2t..2t+1, token g);
++// d = (row g, token 2t), (row g, token 2t+1), (row g+8, token 2t), (row g+8, token 2t+1).
++__device__ __forceinline__ void mma_1688(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
++    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
++                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++                 : "r"(a0), "r"(a1), "r"(b0));
++}
++#endif
++
+ #if FNX_ARCH >= 80 && !FNX_HIP
+ // d (16 x 8) += a (16 x 16, row-major) b (16 x 8, col-major): Ampere's HMMA.16816, f16 products with f32 accumulation. Lane (g = lane / 4,
+ // t = lane % 4) holds a0 = (row g, k 2t..2t+1), a1 = (row g + 8, k 2t..), a2 = (row g, k 2t + 8..), a3 = (row g + 8, k 2t + 8..);
+@@ -535,6 +549,18 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
+         for (int b = 0; b < 2 * TT; ++b)
+ #pragma unroll
+             for (int j = 0; j < 4; ++j) acc[a][b][j] = 0.f;
++#elif FNX_MOE_MMA1688
++    // sm_75 m16n8k8: the warp's 32 rows x 16 TT tokens = 2 row tiles of 16 x 2 TT token tiles of 8
++    const int lane = threadIdx.x & 31, g8 = lane >> 2, t4 = lane & 3;
++    const __half* arow = sw + (rg * 32 + g8) * MM_LD + 2 * t4;                  // + 16 MM_LD for tile row 1
++    const __half* bcol = sx + (tb * 16 + g8) * MM_LD + 2 * t4;                  // + 8 MM_LD per token tile
++    float acc[2][2 * TT][4];
++#pragma unroll
++    for (int a = 0; a < 2; ++a)
++#pragma unroll
++        for (int b = 0; b < 2 * TT; ++b)
++#pragma unroll
++            for (int j = 0; j < 4; ++j) acc[a][b][j] = 0.f;
+ #else
+     // the warp's 32 rows x 16 TT tokens on HMMA.884 (mma_884): quad-pair q (lanes 4q..4q+3, 4q+16..4q+19) takes rows
+     // 16 (q >> 1) and tokens 8 TT (q & 1) of them, as 2 x TT tiles of 8 x 8; this lane loads row / token `rl` of a tile
+@@ -607,6 +633,26 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
+                 for (int r = 0; r < 2; ++r)
+ #pragma unroll
+                     for (int u = 0; u < 2 * TT; ++u) mma_16816(acc[r][u], fa[r][0], fa[r][1], fa[r][2], fa[r][3], fb[u][0], fb[u][1]);
++#elif FNX_MOE_MMA1688
++                // sm_75 m16n8k8: two 8-k steps per 16-k tile; a fragment feeds 2TT tokens / 2 row tiles
++#pragma unroll
++                for (int h = 0; h < 2; ++h) {
++                    const int k8 = kk + h * 8;
++                    uint32_t fa[2][2], fb[2 * TT];
++#pragma unroll
++                    for (int r = 0; r < 2; ++r) {
++                        const __half* ap = arow + r * 16 * MM_LD + k8;
++                        fa[r][0] = *reinterpret_cast<const uint32_t*>(ap);
++                        fa[r][1] = *reinterpret_cast<const uint32_t*>(ap + 8 * MM_LD);
++                    }
++#pragma unroll
++                    for (int u = 0; u < 2 * TT; ++u)
++                        fb[u] = *reinterpret_cast<const uint32_t*>(bcol + u * 8 * MM_LD + k8);
++#pragma unroll
++                    for (int r = 0; r < 2; ++r)
++#pragma unroll
++                        for (int u = 0; u < 2 * TT; ++u) mma_1688(acc[r][u], fa[r][0], fa[r][1], fb[u]);
++                }
+ #else
+                 // 16 k: a 16-byte load per tile row (8 k) twice; each 4 k of it is one HMMA's operand
+                 uint4 a[2][2], b[TT][2];
+@@ -658,6 +704,18 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
+         for (int u = 0; u < 2 * TT; ++u)
+ #pragma unroll
+             for (int j = 0; j < 4; ++j) sob[(u * 8 + 2 * t4 + (j & 1)) * SLD + r * 16 + g + (j >> 1) * 8] = acc[r][u][j];
++#elif FNX_MOE_MMA1688
++    // m16n8k8: lane (g8, t4) holds (row g8, token 2t4), (row g8, 2t4+1), (row g8+8, 2t4), (row g8+8, 2t4+1)
++    float* sob = so + (split ? tg * LO * SLD : tb * 16 * SLD) + rg * 32;   // the warp's rows, its first token
++#pragma unroll
++    for (int r = 0; r < 2; ++r)
++#pragma unroll
++        for (int u = 0; u < 2 * TT; ++u)
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                sob[(u * 8 + 2 * t4 + j) * SLD + r * 16 + g8] = acc[r][u][j];
++                sob[(u * 8 + 2 * t4 + j) * SLD + r * 16 + g8 + 8] = acc[r][u][2 + j];
++            }
+ #else
+     // a lane's accumulators in an 8 x 8 tile (measured, tools/m884_probe.cu): rows r0 and r0 + 2, columns cb, cb + 1,
+     // cb + 4, cb + 5, in the order (r0,cb) (r0,cb+1) (r1,cb) (r1,cb+1) (r0,cb+4) (r0,cb+5) (r1,cb+4) (r1,cb+5)
+diff --git a/engine/src/split/src/prefill.cu b/engine/src/split/src/prefill.cu
+index 1625632be..a4380c4fb 100644
+--- a/engine/src/split/src/prefill.cu
++++ b/engine/src/split/src/prefill.cu
+@@ -84,6 +84,40 @@ __device__ float pf_block_sum(float v, float* sh) {
+ }
+ 
+ // ---------------------------------------------------------------- conversions
++__global__ void k_f16_f32(const __half* __restrict__ x, int rows, int cols, float* __restrict__ y, int ldy);
++// Shale v0.8 PF_F16ACC_SM75 style: vectorized uint4 (8 x __half -> 8 x float) conversion.
++// All F16ACC staging buffers are 256-byte aligned, and every GEMM output element count is a multiple of 8.
++// Each thread handles 8 halves with 4 __half22float2 conversions, 16-byte loads/stores, and integer row math
++// (no per-element 64-bit division/modulo). Bitwise identical to k_f16_f32.
++__global__ void k_f16_f32_v4(const uint4* __restrict__ x, int rows, int cols, float4* __restrict__ y, int ldy) {
++    const int col8 = cols >> 3;
++    const int row_f4 = ldy;
++    for (size_t e8 = (size_t) blockIdx.x * blockDim.x + threadIdx.x; e8 < (size_t) rows * col8;
++         e8 += (size_t) gridDim.x * blockDim.x) {
++        const int row = (int) (e8 / col8);
++        const int c8 = (int) (e8 - (size_t) row * col8);
++        const uint4 v = x[e8];
++        const __half2 h0 = *reinterpret_cast<const __half2*>(&v.x);
++        const __half2 h1 = *reinterpret_cast<const __half2*>(&v.y);
++        const __half2 h2 = *reinterpret_cast<const __half2*>(&v.z);
++        const __half2 h3 = *reinterpret_cast<const __half2*>(&v.w);
++        const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
++        const float2 f2 = __half22float2(h2), f3 = __half22float2(h3);
++        float4* d = y + (size_t) row * row_f4 + c8 * 2;
++        d[0] = make_float4(f0.x, f0.y, f1.x, f1.y);
++        d[1] = make_float4(f2.x, f2.y, f3.x, f3.y);
++    }
++}
++inline void k_f16_f32_dispatch(const __half* x, int rows, int cols, float* y, int ldy, cudaStream_t s) {
++    const size_t n = (size_t) rows * cols;
++    if ((cols & 7) == 0 && (ldy & 7) == 0 && ((uintptr_t) x & 15) == 0 && ((uintptr_t) y & 15) == 0) {
++        const size_t n8 = n >> 3;
++        k_f16_f32_v4<<<grid_for(n8), 256, 0, s>>>(reinterpret_cast<const uint4*>(x), rows, cols,
++                                                  reinterpret_cast<float4*>(y), ldy >> 2);
++    } else {
++        k_f16_f32<<<grid_for(n), 256, 0, s>>>(x, rows, cols, y, ldy);
++    }
++}
+ __global__ void k_f16_f32(const __half* __restrict__ x, int rows, int cols, float* __restrict__ y, int ldy) {
+     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < (size_t) rows * cols; e += (size_t) gridDim.x * blockDim.x)
+         y[(e / cols) * ldy + e % cols] = __half2float(x[e]);
+@@ -503,7 +537,7 @@ void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X
+         __half* tmp = reinterpret_cast<__half*>(p.up32);   // up32 is free outside the hc read
+         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, cols, &one, W, CUDA_R_16F, cols, X, CUDA_R_16F, cols, &zero, tmp,
+                          CUDA_R_16F, rows, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm f16");
+-        k_f16_f32<<<grid_for((size_t) rows * C), 256, 0, s>>>(tmp, C, rows, out, ldo);
++        k_f16_f32_dispatch(tmp, C, rows, out, ldo, s);
+     } else {
+         const float one = 1.0f;
+         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, cols, &one, W, CUDA_R_16F, cols, X, CUDA_R_16F, cols, &beta, out,
+@@ -706,7 +740,7 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
+         const __half one = __float2half(1.0f), zero = __float2half(0.0f);
+         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.xh,
+                          CUDA_R_16F, D, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm f16 (hc up)");
+-        k_f16_f32<<<grid_for((size_t) D * C), 256, 0, s>>>(p.xh, C, D, p.up32, D);
++        k_f16_f32_dispatch(p.xh, C, D, p.up32, D, s);
+     } else {
+         const float one = 1.0f, zero = 0.0f;
+         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.up32,
+diff --git a/engine/src/split/src/session.cpp b/engine/src/split/src/session.cpp
+index 2cce1e768..42fa47c67 100644
+--- a/engine/src/split/src/session.cpp
++++ b/engine/src/split/src/session.cpp
+@@ -414,7 +414,13 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+     // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
+     // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
+     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
+-    constexpr double ROUND_MS = 11.2, DRAFT_ROW_MS = 1.3, DRAFT_CALL_MS = 0.65, DECAY = 0.97;
++    // 2026-12-24: the cost model was Q4 lab (2026-10-25); Q6 measurements say a round is 13.7-14.5 ms and a draft
++    // call's card0 graph critical path is ~1.2 ms (overthink/bw-audit-q6-20261223.md), i.e. DRAFT_CALL_MS was ~2x low
++    // and long chains looked cheaper than they are. Env-tunable now; defaults unchanged (old behaviour).
++    static const double ROUND_MS = env_num("FNX_ADAPT_ROUND_MS", 11.2);
++    static const double DRAFT_ROW_MS = env_num("FNX_ADAPT_ROW_MS", 1.3);
++    static const double DRAFT_CALL_MS = env_num("FNX_ADAPT_CALL_MS", 0.65);
++    constexpr double DECAY = 0.97;
+     std::vector<double> tried(MAXT, 1.0), stood(MAXT, 0.7);   // a prior of 70% at every position
+     auto chain_len = [&](double call_ms) {
+         int best = K_;
+diff --git a/strata_qwen4-tp2-nvlink-example.sh b/strata_qwen4-tp2-nvlink-example.sh
+index 3d356fec1..22afb4419 100755
+--- a/strata_qwen4-tp2-nvlink-example.sh
++++ b/strata_qwen4-tp2-nvlink-example.sh
+@@ -130,7 +130,7 @@ env = {
+ # 注意 FNX_EAGER 在引擎侧是「非空即生效」（getenv() != nullptr），所以这里显式过滤空串和 0。
+ # 2026-12-23: FNX_PF_ROUTER_F16 加入透传（prefill router W_hi/W_lo 双 f16 GEMM，~1e-7 相对精度；
+ # 引擎默认 0=关；A/B 时在 unit env 设 1，接线本身不改变生产行为）
+-for _k in ("FNX_OP_TIME", "FNX_EAGER", "FNX_PF_TIMING", "FNX_PF_BREAKDOWN", "FNX_OP_TIME_W", "FNX_PF_ROUTER_F16"):
++for _k in ("FNX_OP_TIME", "FNX_EAGER", "FNX_PF_TIMING", "FNX_PF_BREAKDOWN", "FNX_OP_TIME_W", "FNX_PF_ROUTER_F16", "FNX_PFX_GDN_TC"):
+     _v = os.environ.get(_k)
+     if _v not in (None, "", "0"):
+         env[_k] = _v

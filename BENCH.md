@@ -325,3 +325,41 @@ decode 长文（32K prompt、900 tok 目标）：**209.4 tok/s**（14.18 ms/轮�
 
 `STRATA_Q40_DOWN=1/0`：moe_down@0 0.94（特化）vs 0.86（通用）ms、@1 1.02 vs 0.97——特化核无收益可复现
 （跨轮方差 ±0.3 ms 量级）。**默认值不动**；要定论需 2048-token 长程干净 A/B。数据：`strata-q6-optime-{prod,q40off}.log`。
+
+## 12. 2026-12-23/24 Shale prefill 机制移植（三项采纳 · 三项否决 · 32K 冷读 4.76k→5.2~5.5k tok/s）
+
+背景：`github.com/2954-ly/shale` v0.8.2-tp2（同源 Strata 分支，2×2080Ti NVLink TP2）16K 冷 prefill
+8,355–9,847 tok/s。逐机制映射到本 fork（真 TP2，Q6 混合档）后单项 A/B（200W、`reused=0` 冷读、
+`tp2_bench.py`、交替重复；桌面 Firefox/LCEDA 在跑，绝对值在 4.6~5.5k 波动，故一律同轮对比）。
+
+### 12.1 采纳（已进生产）
+
+| 机制 | 开关 | 32K 冷读 | 8K | 重复 |
+|---|---|---|---|---|
+| GDN sm_75 Tensor Core 扫描（`m16n8k8`×2，Shale `GDN_MMA_TURING` 同族） | `FNX_PFX_GDN_TC=1` | 4763 → 4965/4955/4988（**+4.2~4.7%**） | +2.1% | 3 |
+| MoE prompt MMA 换 `m16n8k8.f16`（Shale 同指令族；m8n8k4 43 TFLOPS → m16n8k8 80 TFLOPS 微基准） | `STRATA_SPLIT_MOE1688`（默认 ON） | 4914 → 5187（**+5.5%**） | 持平 | 3 |
+| router 双 f16 TC GEMM（W_hi/W_lo，替代 f32 sgemm） | `FNX_PF_ROUTER_F16=1` | 5147 → 5243（**+1.9%**） | +1.2% | 2 |
+
+生产终态（fresh nonce，200W）：8K **4301** / 32K **5172** tok/s；breakdown 轮（独占）32K 5480。
+分段（32K，card0）：moe+sh 2330→**2017ms**（-13%）/ gdn 1037 / attn 693 / qsa 217 / hc 30。
+
+数值验证（非 bit-exact，但确定性不变，漂移在引擎天然带内）：同 prompt 首 token logits——
+新路径 vs 基线 max|Δ| 3.06~3.90、top1 同、top10 重 9/10；对照基线 vs decode q8_1 路径（引擎
+天然 prefill/decode 差异）max|Δ| 14.47、top10 仅 1/10。MoE 核另有独立块测试（split/非 split、
+n=16..128）对 CPU f32 参考 ≤3.8e-6。
+
+### 12.2 否决（勿重试）
+
+| 机制 | 结果 |
+|---|---|
+| FP16 累加 prefill（Shale `PF_F16ACC_SM75` 同思想，`FNX_PF_F16ACC=1`） | 32K -1.6% / 8K -3.9%（Q6 + cublasLt HC 校准下净负） |
+| PF_JOB 64→128（分摊权重反量化） | -5.7% @32K；smem 缩到 27.6KB（2 blocks/SM）版 warmup 必崩非法访存（未定位） |
+| QSA indexer 投影 f16 TC GEMM | -0.6~-0.8%（噪声内略负） |
+| 共享专家并入 MoE launch（`FNX_PF_EXTRA=2`） | 历史已否决（§5.0BJ，12-19） |
+
+### 12.3 代码与数据
+
+- 补丁：`patches/prefill-sm75-tc-20261224.patch`（引擎仓 `master` 分支 commits f4088e519..8a3b9c781：
+  f16→f32 向量化转换 / m16n8k8 MoE 核 / 自适应 draft 常数 env 化 / GDN TC 透传）。
+- 数据：`tp2-forensics/{shale-port,shale-bd,moe1688,moe1688-repeat,moe1688-q8logits,routerf16,idx16,pf128,adaptcal*}-*.log|json`；
+  过程记录 `TP2-HANDOFF.md` §5.0BU-*。
