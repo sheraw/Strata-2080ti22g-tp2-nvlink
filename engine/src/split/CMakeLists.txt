@@ -19,6 +19,7 @@ set(STRATA_SPLIT_CARDS "2" CACHE STRING "card counts strata-split is built for (
 set(STRATA_SPLIT_MODEL "fnx" CACHE STRING "model geometry strata-split is built for (fnx, q4lite)")
 set(STRATA_SPLIT_ARCH "" CACHE STRING "compute capability strata-split is built for (e.g. 86)")
 set(STRATA_SPLIT_PF_JOB "64" CACHE STRING "rows of one expert per prompt-path job: 64 (default) or 128")
+option(STRATA_SPLIT_MOE1688 "sm_75 routed-expert prompt MMA via m16n8k8.f16 (default ON; 2026-12-23 A/B 32K +5.5%)" ON)
 option(STRATA_SPLIT_HOSTRING "exchange sums through host memory instead of GPU P2P" ON)
 if(STRATA_SPLIT_HOSTRING)
   set(_fnx_hostring 1)
@@ -155,6 +156,8 @@ foreach(_n ${STRATA_SPLIT_CARDS})
   target_include_directories(${_t} PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
   target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_Q4LITE=${_fnx_q4lite} FNX_HOSTRING=${_fnx_hostring} FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
                              FNX_DIR="${_sp}")
+  # only moe_mma.cu sees the flag, so toggling it recompiles that one object (the kernel is in its own TU)
+  set_source_files_properties(${_sp}/src/moe_mma.cu PROPERTIES COMPILE_DEFINITIONS "FNX_MOE_MMA1688=$<BOOL:${STRATA_SPLIT_MOE1688}>")
   target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
   set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
                         CXX_STANDARD 17)

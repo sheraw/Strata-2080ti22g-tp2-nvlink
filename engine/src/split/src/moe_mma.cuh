@@ -10,6 +10,9 @@
 // shapes (tools/moe_mma_bench, 4,096 tokens) this takes gate|up 3.4 ms and down 2.2 ms per layer and card, against
 // 4.8 and 4.0 ms for 8 warps of 16-row tiles at 128 columns.
 #include <mma.h>   // HIP: src/hip/mma.h (gfx12 WMMA)
+#ifndef FNX_MOE_MMA1688
+#define FNX_MOE_MMA1688 0
+#endif
 
 namespace {
 
@@ -344,6 +347,17 @@ __device__ __forceinline__ void mma_884(float (&d)[8], unsigned a0, unsigned a1,
 }
 #endif
 
+#if FNX_MOE_MMA1688 && !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
+// Turing m16n8k8.f16: 16 weight rows x 8 tokens x 8 k (4x the work of m8n8k4 per instruction; the GDN prompt scan's arm).
+// Lane (g = lane >> 2, t = lane & 3): a0/a1 = (row g, k 2t..2t+1) and (row g + 8, same k); b0 = (k 2t..2t+1, token g);
+// d = (row g, token 2t), (row g, token 2t+1), (row g+8, token 2t), (row g+8, token 2t+1).
+__device__ __forceinline__ void mma_1688(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(b0));
+}
+#endif
+
 #if FNX_ARCH >= 80 && !FNX_HIP
 // d (16 x 8) += a (16 x 16, row-major) b (16 x 8, col-major): Ampere's HMMA.16816, f16 products with f32 accumulation. Lane (g = lane / 4,
 // t = lane % 4) holds a0 = (row g, k 2t..2t+1), a1 = (row g + 8, k 2t..), a2 = (row g, k 2t + 8..), a3 = (row g + 8, k 2t + 8..);
@@ -535,6 +549,18 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
         for (int b = 0; b < 2 * TT; ++b)
 #pragma unroll
             for (int j = 0; j < 4; ++j) acc[a][b][j] = 0.f;
+#elif FNX_MOE_MMA1688
+    // sm_75 m16n8k8: the warp's 32 rows x 16 TT tokens = 2 row tiles of 16 x 2 TT token tiles of 8
+    const int lane = threadIdx.x & 31, g8 = lane >> 2, t4 = lane & 3;
+    const __half* arow = sw + (rg * 32 + g8) * MM_LD + 2 * t4;                  // + 16 MM_LD for tile row 1
+    const __half* bcol = sx + (tb * 16 + g8) * MM_LD + 2 * t4;                  // + 8 MM_LD per token tile
+    float acc[2][2 * TT][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 2 * TT; ++b)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[a][b][j] = 0.f;
 #else
     // the warp's 32 rows x 16 TT tokens on HMMA.884 (mma_884): quad-pair q (lanes 4q..4q+3, 4q+16..4q+19) takes rows
     // 16 (q >> 1) and tokens 8 TT (q & 1) of them, as 2 x TT tiles of 8 x 8; this lane loads row / token `rl` of a tile
@@ -607,6 +633,26 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
                 for (int r = 0; r < 2; ++r)
 #pragma unroll
                     for (int u = 0; u < 2 * TT; ++u) mma_16816(acc[r][u], fa[r][0], fa[r][1], fa[r][2], fa[r][3], fb[u][0], fb[u][1]);
+#elif FNX_MOE_MMA1688
+                // sm_75 m16n8k8: two 8-k steps per 16-k tile; a fragment feeds 2TT tokens / 2 row tiles
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int k8 = kk + h * 8;
+                    uint32_t fa[2][2], fb[2 * TT];
+#pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        const __half* ap = arow + r * 16 * MM_LD + k8;
+                        fa[r][0] = *reinterpret_cast<const uint32_t*>(ap);
+                        fa[r][1] = *reinterpret_cast<const uint32_t*>(ap + 8 * MM_LD);
+                    }
+#pragma unroll
+                    for (int u = 0; u < 2 * TT; ++u)
+                        fb[u] = *reinterpret_cast<const uint32_t*>(bcol + u * 8 * MM_LD + k8);
+#pragma unroll
+                    for (int r = 0; r < 2; ++r)
+#pragma unroll
+                        for (int u = 0; u < 2 * TT; ++u) mma_1688(acc[r][u], fa[r][0], fa[r][1], fb[u]);
+                }
 #else
                 // 16 k: a 16-byte load per tile row (8 k) twice; each 4 k of it is one HMMA's operand
                 uint4 a[2][2], b[TT][2];
@@ -658,6 +704,18 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
         for (int u = 0; u < 2 * TT; ++u)
 #pragma unroll
             for (int j = 0; j < 4; ++j) sob[(u * 8 + 2 * t4 + (j & 1)) * SLD + r * 16 + g + (j >> 1) * 8] = acc[r][u][j];
+#elif FNX_MOE_MMA1688
+    // m16n8k8: lane (g8, t4) holds (row g8, token 2t4), (row g8, 2t4+1), (row g8+8, 2t4), (row g8+8, 2t4+1)
+    float* sob = so + (split ? tg * LO * SLD : tb * 16 * SLD) + rg * 32;   // the warp's rows, its first token
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int u = 0; u < 2 * TT; ++u)
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                sob[(u * 8 + 2 * t4 + j) * SLD + r * 16 + g8] = acc[r][u][j];
+                sob[(u * 8 + 2 * t4 + j) * SLD + r * 16 + g8 + 8] = acc[r][u][2 + j];
+            }
 #else
     // a lane's accumulators in an 8 x 8 tile (measured, tools/m884_probe.cu): rows r0 and r0 + 2, columns cb, cb + 1,
     // cb + 4, cb + 5, in the order (r0,cb) (r0,cb+1) (r1,cb) (r1,cb+1) (r0,cb+4) (r0,cb+5) (r1,cb+4) (r1,cb+5)
