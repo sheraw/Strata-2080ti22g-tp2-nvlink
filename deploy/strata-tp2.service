@@ -29,9 +29,25 @@ Environment=LOOKUP=15
 Environment=EXPERT_RAM_GIB=0
 Environment=WARMUP=0
 Environment=FNX_PF_ROWS=4096
+# 2026-12-23: Shale sm_75 GDN Tensor Core chunk scan (m16n8k8 x2), A/B 32K cold prefill 4763 -> 4955/4988 tok/s (+4.2%/+4.7%); input-invariant bit-exact scan.
+Environment=FNX_PFX_GDN_TC=1
+# 2026-12-23: prefill router W_hi/W_lo dual f16 TC GEMM (vs f32 sgemm); A/B 32K 5147->5243 (+1.9%), 8K +1.2%.
+Environment=FNX_PF_ROUTER_F16=1
+Environment=FNX_PF_HCSPLIT_LT=2
+# 2026-12-24: 并发优化（A/B: relay30/31，greedy 逐字节一致）：
+#  - FNX_BATCH_DRAFT=1：多槽草稿层调用合并成一次 batch 调用（2 槽稳态每槽 88→104 tok/s，窗口 18.3→14.7ms，
+#    draft_next 3.9→1.8ms；NVIDIA 侧原本默认关，AMD 侧默认开）
+#  - FNX_PF_DECODE_SHARE=0.5：prompt 读取期间按 0.5:1 时间比例让出给解码窗口（20K prompt 读时解码槽
+#    从 23 tok/5.27s 提升到 53 tok/1.33s；代价：并发 prefill 最长 +50%）
+#  - FNX_PF_YIELD_ROWS=4096：并发时 prefill pass 上限 4096 行（原 8192，解码窗隔更短）
+Environment=FNX_BATCH_DRAFT=1
+Environment=FNX_PF_DECODE_SHARE=0.5
+Environment=FNX_PF_YIELD_ROWS=4096
 Environment=BATCH=2
 Environment=STRATA_BATCH_MTP=1
 Environment=STRATA_BATCH_MTP_SERIAL=1
+Environment=STRATA_LOOP_DEBUG=1
+Environment=REASONING_BUDGET_TOKENS=16384
 # 2026-12-14：两卡 QSA split 在 chunk 满 8192 行时越界（prefill.cu:1779 peer copy），当时关掉。
 # 2026-12-15：两拍 flag 竞态修复（FORK #6）后长 prompt 全过，重新打开；250W 下 prefill +11.9%、decode +5%。
 # 2026-12-17：150W 生产档重测即当前基线（BENCH.md §9：decode 207~220 tok/s、prefill 128K 3547 tok/s）。
