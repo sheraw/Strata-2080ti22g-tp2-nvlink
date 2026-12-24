@@ -84,6 +84,40 @@ __device__ float pf_block_sum(float v, float* sh) {
 }
 
 // ---------------------------------------------------------------- conversions
+__global__ void k_f16_f32(const __half* __restrict__ x, int rows, int cols, float* __restrict__ y, int ldy);
+// Shale v0.8 PF_F16ACC_SM75 style: vectorized uint4 (8 x __half -> 8 x float) conversion.
+// All F16ACC staging buffers are 256-byte aligned, and every GEMM output element count is a multiple of 8.
+// Each thread handles 8 halves with 4 __half22float2 conversions, 16-byte loads/stores, and integer row math
+// (no per-element 64-bit division/modulo). Bitwise identical to k_f16_f32.
+__global__ void k_f16_f32_v4(const uint4* __restrict__ x, int rows, int cols, float4* __restrict__ y, int ldy) {
+    const int col8 = cols >> 3;
+    const int row_f4 = ldy;
+    for (size_t e8 = (size_t) blockIdx.x * blockDim.x + threadIdx.x; e8 < (size_t) rows * col8;
+         e8 += (size_t) gridDim.x * blockDim.x) {
+        const int row = (int) (e8 / col8);
+        const int c8 = (int) (e8 - (size_t) row * col8);
+        const uint4 v = x[e8];
+        const __half2 h0 = *reinterpret_cast<const __half2*>(&v.x);
+        const __half2 h1 = *reinterpret_cast<const __half2*>(&v.y);
+        const __half2 h2 = *reinterpret_cast<const __half2*>(&v.z);
+        const __half2 h3 = *reinterpret_cast<const __half2*>(&v.w);
+        const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+        const float2 f2 = __half22float2(h2), f3 = __half22float2(h3);
+        float4* d = y + (size_t) row * row_f4 + c8 * 2;
+        d[0] = make_float4(f0.x, f0.y, f1.x, f1.y);
+        d[1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+    }
+}
+inline void k_f16_f32_dispatch(const __half* x, int rows, int cols, float* y, int ldy, cudaStream_t s) {
+    const size_t n = (size_t) rows * cols;
+    if ((cols & 7) == 0 && (ldy & 7) == 0 && ((uintptr_t) x & 15) == 0 && ((uintptr_t) y & 15) == 0) {
+        const size_t n8 = n >> 3;
+        k_f16_f32_v4<<<grid_for(n8), 256, 0, s>>>(reinterpret_cast<const uint4*>(x), rows, cols,
+                                                  reinterpret_cast<float4*>(y), ldy >> 2);
+    } else {
+        k_f16_f32<<<grid_for(n), 256, 0, s>>>(x, rows, cols, y, ldy);
+    }
+}
 __global__ void k_f16_f32(const __half* __restrict__ x, int rows, int cols, float* __restrict__ y, int ldy) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < (size_t) rows * cols; e += (size_t) gridDim.x * blockDim.x)
         y[(e / cols) * ldy + e % cols] = __half2float(x[e]);
@@ -503,7 +537,7 @@ void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X
         __half* tmp = reinterpret_cast<__half*>(p.up32);   // up32 is free outside the hc read
         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, cols, &one, W, CUDA_R_16F, cols, X, CUDA_R_16F, cols, &zero, tmp,
                          CUDA_R_16F, rows, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm f16");
-        k_f16_f32<<<grid_for((size_t) rows * C), 256, 0, s>>>(tmp, C, rows, out, ldo);
+        k_f16_f32_dispatch(tmp, C, rows, out, ldo, s);
     } else {
         const float one = 1.0f;
         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, cols, &one, W, CUDA_R_16F, cols, X, CUDA_R_16F, cols, &beta, out,
@@ -706,7 +740,7 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
         const __half one = __float2half(1.0f), zero = __float2half(0.0f);
         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.xh,
                          CUDA_R_16F, D, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm f16 (hc up)");
-        k_f16_f32<<<grid_for((size_t) D * C), 256, 0, s>>>(p.xh, C, D, p.up32, D);
+        k_f16_f32_dispatch(p.xh, C, D, p.up32, D, s);
     } else {
         const float one = 1.0f, zero = 0.0f;
         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.up32,
