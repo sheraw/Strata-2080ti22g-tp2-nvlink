@@ -399,6 +399,12 @@ struct Server {
     long clock = 0;
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
+    // 2026-12-24: a prompt read while other slots decode gives the decoding windows their share of the time
+    // (FNX_PF_DECODE_SHARE: ms of decoding per ms the read spent; 0: one window a chunk, as before), and a read's
+    // pass while another slot decodes is capped at FNX_PF_YIELD_ROWS rows (default 8192: the old bound) so a window runs sooner
+    double pf_decode_share = 0.0;
+    int pf_yield_rows = 8192;
+    std::chrono::steady_clock::time_point pf_last{};
 
     // slot i's request is ended by BSTOP <i>, or by a STOP that came while it was the latest request line (STOP acts on
     // the latest request, which here decodes in a slot)
@@ -449,6 +455,12 @@ struct Server {
     }
 
     Server(const Args& args, fnx::Model& model, fnx::Engine& eng, Input& input) : a(args), m(model), e(eng), in(input) {
+        pf_decode_share = fnx::env_num("FNX_PF_DECODE_SHARE", 0.0);
+        if (!(pf_decode_share >= 0.0) || pf_decode_share > 8.0)
+            throw std::runtime_error("FNX_PF_DECODE_SHARE: a number from 0 to 8, got " + std::to_string(pf_decode_share));
+        pf_yield_rows = (int) fnx::env_int("FNX_PF_YIELD_ROWS", 8192);
+        if (pf_yield_rows < 1 || pf_yield_rows > 8192)
+            throw std::runtime_error("FNX_PF_YIELD_ROWS: 1 to 8192, got " + std::to_string(pf_yield_rows));
         cache = std::make_shared<fnx::ConvCache>();
         cache->budget = (size_t) a.cache_mib << 20;
         slots.resize((size_t) a.batch);
@@ -744,12 +756,25 @@ struct Server {
             say("PP " + std::to_string(done) + " " + std::to_string(total));
             if (in.stop_now) throw Interrupted{done};
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
+            const auto now = std::chrono::steady_clock::now();
+            const double pf_ms = std::chrono::duration<double, std::milli>(now - pf_last).count();
+            pf_last = now;
             if (!any_decoding()) return;
+            const double budget = pf_ms * pf_decode_share;
+            const auto d0 = std::chrono::steady_clock::now();
             try {
-                decode_step();
+                for (;;) {
+                    const auto s0 = std::chrono::steady_clock::now();
+                    decode_step();
+                    if (!any_decoding()) break;
+                    const auto s1 = std::chrono::steady_clock::now();
+                    if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d0).count() >= budget) break;
+                    if (std::chrono::duration<double, std::milli>(s1 - s0).count() < 0.2) break;   // no window ran (paused): no spin
+                }
             } catch (const fnx::Refused& ex) {
                 throw std::runtime_error(std::string("a decoding window during a prompt read: ") + ex.what());
             }
+            pf_last = std::chrono::steady_clock::now();   // (the decoding time is not the read's)
         };
     }
 
@@ -828,7 +853,8 @@ struct Server {
         fnx::GenStats st;
         try {
             reading = slot;
-            e.set_pass_rows(any_decoding() ? 8192 : 0);   // other requests decode: they run between passes, so a pass stays at most 8192 rows (what 2 chunks of 4096 were)
+            pf_last = std::chrono::steady_clock::now();
+            e.set_pass_rows(any_decoding() ? pf_yield_rows : 0);   // other requests decode: they run between passes, so a pass stays bounded
             s.read(r.ids, st, progress(-1, r.seq), r.hints);
             reading = -1;
         } catch (const Interrupted& it) {
@@ -919,7 +945,8 @@ struct Server {
         fnx::GenStats st;
         try {
             reading = i;
-            e.set_pass_rows(any_decoding() ? 8192 : 0);
+            pf_last = std::chrono::steady_clock::now();
+            e.set_pass_rows(any_decoding() ? pf_yield_rows : 0);
             s.read(r.ids, st, progress(i, r.seq), r.hints);
             reading = -1;
         } catch (const Interrupted& it) {

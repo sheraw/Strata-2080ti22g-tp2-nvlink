@@ -84,6 +84,22 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     horizon_ = (double) horizon;
     if (e_.warm_capture_ms > 0.0) capture_ms_ = e_.warm_capture_ms;   // FNX_PRECAP: the capture's measured cost, not the default
     trace_ = env_int("FNX_BATCH_TRACE", 0) != 0;
+    // 2026-12-24: the batch plan's cost priors (RowCost: Q4 lab, 2026-10-25) are tunable for another pack (Q6 TP2:
+    // round 13.7-14.5 ms, a draft call's critical path ~1.2 ms: see overthink/bw-audit-q6-20261223.md)
+    auto num = [](const char* name, double& v) {
+        const double x = env_num(name, v);
+        if (!(x > 0.0)) throw std::runtime_error(std::string(name) + ": a positive number, got " + std::to_string(x));
+        v = x;
+    };
+    num("FNX_BATCH_ROUND_MS", cost_.round_ms);
+    num("FNX_BATCH_ROW_LO", cost_.row_lo);
+    num("FNX_BATCH_ROW_HI", cost_.row_hi);
+    num("FNX_BATCH_CALL_MS", cost_.call_ms);
+    num("FNX_BATCH_CHAIN_MS", cost_.chain_ms);
+    num("FNX_BATCH_GROUP_MS", cost_.group_ms);
+    const long long knee = env_int("FNX_BATCH_KNEE", cost_.knee);
+    if (knee < 1 || knee > MAXT) throw std::runtime_error("FNX_BATCH_KNEE: 1 to " + std::to_string(MAXT) + ", got " + std::to_string(knee));
+    cost_.knee = (int) knee;
 }
 
 bool BatchDecoder::is_eos(int t) const { return std::find(eos_.begin(), eos_.end(), t) != eos_.end(); }
@@ -290,7 +306,14 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     const int ng = (int) going.size();
     static const double df2_call_ms = env_num("FNX_DF2_CALL_MS", 2.5);   // one lane's drafter round (about 3 ms alone, overlapped between lanes)
     for (RowOffer& of : offers) of.first_ms = df2 ? df2_call_ms : 0.0;   // (a lane that drafts nothing banks its taps and pays no round)
-    const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp && !df2 ? cost_.call_ms * ng : 0.0);
+    // with FNX_BATCH_DRAFT=1 a draft-layer step is one call for every lane: its cost is shared across the lanes rather
+    // than paid by each (pcost's per-lane call/chain costs are the shared call's cost split among ng lanes)
+    RowCost pcost = cost_;
+    if (mtp && !df2 && batched_draft_) {
+        pcost.call_ms /= ng;
+        pcost.chain_ms /= ng;
+    }
+    const double base = pcost.round_ms + pcost.rows_ms(ng) + (mtp && !df2 ? pcost.call_ms * ng : 0.0);
     std::vector<int> plan;
     if (fixed_ >= 0) {
         for (const RowOffer& of : offers) plan.push_back(std::min(fixed_, of.avail));
@@ -298,11 +321,11 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         std::vector<int> ids;
         for (int i : going) ids.push_back(lanes[(size_t) i]->lane);
         const std::vector<std::vector<int>> held = e_.held_layouts(ids);
-        plan = choose_rows(offers, MAXT, base, cost_, held, capture_ms_ / horizon_);
+        plan = choose_rows(offers, MAXT, base, pcost, held, capture_ms_ / horizon_);
         // what the plan would be with captures free: the same one blocked by the capture's charge SWITCH_AFTER windows
         // in a row is a lasting preference (the first windows' priors can hold a layout that never pays), so it goes in
         // and the capture is paid once
-        const std::vector<int> free_plan = choose_rows(offers, MAXT, base, cost_, held, 0.0);
+        const std::vector<int> free_plan = choose_rows(offers, MAXT, base, pcost, held, 0.0);
         if (free_plan != plan) {
             blocked_streak_ = free_plan == blocked_ ? blocked_streak_ + 1 : 1;
             blocked_ = free_plan;
