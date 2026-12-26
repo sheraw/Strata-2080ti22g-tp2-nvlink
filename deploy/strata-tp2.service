@@ -52,7 +52,14 @@ Environment=REASONING_BUDGET_TOKENS=16384
 # 2026-12-15：两拍 flag 竞态修复（FORK #6）后长 prompt 全过，重新打开；250W 下 prefill +11.9%、decode +5%。
 # 2026-12-17：150W 生产档重测即当前基线（BENCH.md §9：decode 207~220 tok/s、prefill 128K 3547 tok/s）。
 Environment=FNX_PF_QSA_SPLIT=1
-Environment=FNX_ARENA_RESERVE_MIB=2048
+# 2026-12-25：RESERVE 2048→1024（own K/V 池 988→1652 页，700K decode 衰减修复，BENCH §12.5/TP2-HANDOFF §5.0BX）
+Environment=FNX_ARENA_RESERVE_MIB=1024
+# 2026-12-26：decode 窗口 graph 预捕获 + 缓存容量（BENCH §14）
+#   FNX_PRECAP=1：预捕获 uniform batched windows，8K decode +4.47%（双配对实测）
+#   FNX_PRECAP_GRAPHS=512：避免 64 默认容量下的 LRU 驱逐重捕获，32K +9.85~13.90%、8K +2~8%
+#   容量梯度实测：64→256→512→1024 单调上升，2048 反噬；512 为两长度最稳健折中
+Environment=FNX_PRECAP=1
+Environment=FNX_PRECAP_GRAPHS=512
 Environment=CONV_CACHE_MIB=16384
 # 可选：经 tailscale serve 等反代暴露时填你的域名（DNS rebinding 白名单）；纯本地使用删掉这行
 #Environment=STRATA_ALLOWED_HOSTS=your-machine.tailnet-name.ts.net

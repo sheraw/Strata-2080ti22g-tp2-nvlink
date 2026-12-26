@@ -396,3 +396,44 @@ A/B（200W，冷读 reused=0，fresh nonce，交替 B/O/O/B，每臂 md5 断言 
 200k 随机向量 CPU 位等价 PASS + `put()`/`fetch()` 保持同一 `__float2half2_rn` 舍入语义。
 
 编译坑：`moe_mma.cuh` 为头文件，CMake 不跟踪到 `moe_mma.cu.o`，须 `touch moe_mma.cu` 后 rebuild。
+
+## 14. 2026-12-26 Decode 自动化优化（graph 预捕获 + 缓存容量，+8~13%）
+
+### 14.1 性能模型纠错（先读）
+初版审计把「单卡 470 GB/s 峰值」当每卡饱和度，误判 `moe_gu` 98.9% 饱和。
+**TP2 双卡带宽翻倍 = 1232 GB/s 标称**：双卡每窗合计读 3542 MB，带宽算子串行 5.50ms
+⇒ 双卡合计有效 **644 GB/s（52.3%）**；含全窗口 12.3ms 仅 **288 GB/s（23.4%）**。
+`moe_gu` 实为 836.7 GB/s（67.9%）、`gdn_qkvz` 763.8（62.0%）、`router` 262.5（21.3%）。
+⇒ **远未到带宽墙**；分散算子的「可压空间」实为 launch 间隙/调度开销。
+
+### 14.2 逐算子核查与否决
+| 算子 | 结论 |
+|---|---|
+| router (0.46ms 名义空间) | 独立微基准 `decode-auto/micro/router_bench.cu`：`k_gemv_f32` 核本身 **0.371ms/40层**，生产 0.64ms ⇒ 差值 ~0.25ms 是 launch 间隙；f16split 0.388ms 更慢且 max\|d\| 0.228/0.276 超标 → 否决 |
+| moe_down (0.41ms) | Q4_0 特化核已在生产（12-21），occ/特化两连败 |
+| attn_qkv (0.23ms) | `q8s_gemv_segs` qkv 合并已在生产（12-17） |
+| ONEHOP=2 / 250W / PRECAP+SH_FUSE / DRAFT_ADAPT / DEC_QSA_SHARD | 自动化双轮配对全 reject（见 `DECODE-AUTO-PLAN.md` §5） |
+
+### 14.3 已采纳：graph 预捕获 + 缓存容量（零精度风险，纯 env）
+- `FNX_PRECAP=1`：NVIDIA 侧自 0.2.9 冻结为 0，AMD 侧默认 1（+18%）。开启后预热 23 captures / 9 graphs / 0.6s。
+  双配对实测 8K **+4.47%**（180.2→188.2 tok/s）、32K -0.09%。
+- `FNX_PRECAP_GRAPHS=512`（默认 64）：BATCH=2 多会话下 64 容量频繁 LRU 驱逐重捕获（每次 ~10ms）。
+  容量梯度三轮配对（`decode-auto/results/G{1,2,3}_*.json`）：
+
+| 轮次 | G256 | G512 | G1024 | G2048 |
+|---|---:|---:|---:|---:|
+| G1 | +0.69% / +5.82% | +2.13% / **+13.90%** | — | — |
+| G2 | — | +7.74% / +9.85% | **+9.78% / +10.78%** | — |
+| G3 | — | — | **+12.21%** / +0.50% | -4.07% / -1.10% |
+
+（每格 = 8K / 32K 相对同轮 BASE+BASE2 均值的 decode tok/s 变化）
+
+**合计效果**：8K ~180-195、32K ~178-185 tok/s，相比优化前 8K ~173-180 / 32K ~159-175
+**实质提升约 +8~13%**；G2048 反噬故不采用，G512 为两长度最稳健折中。
+
+### 14.4 复现与回滚
+- 自动化工具：`decode-auto/run_arm.sh`（单臂 relay + telemetry + trap 恢复 + md5 断言）、
+  `decode-auto/analyze.py`（配对符号检验门禁）；计划与全部数据 `DECODE-AUTO-PLAN.md`。
+- 生产配置：`deploy/strata-tp2.service` 中 `FNX_PRECAP=1` + `FNX_PRECAP_GRAPHS=512`，
+  引擎仍为 OPT3 `a123d4aa7`（`6c27c57a`），200W。
+- 回滚：删除上述两行 env + `systemctl --user daemon-reload` + `restart strata-tp2.service`。

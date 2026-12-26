@@ -8,7 +8,7 @@
 | 上游 | `github.com/hicaonmb/Strata-2080ti22g-tp2`（源码快照；接手时该检出目录无 `.git`，commit 未知，以 `SRC/` 为准） |
 | 更上游 | `github.com/johnfink8/sfnx`（split 引擎，MIT，John Fink）→ `github.com/Niko1221/Strata`（MIT，Niko1221 and the Strata contributors） |
 | 上游引擎版本 | sfnx 0.1.70 lineage（`split/src/strata-split-2`） |
-| 本 fork 搭建日期 | 2026-12-14 · **最后更新 2026-12-26**（含 12-15 QSA 竞态修复、12-16 PP 行与内核优化、12-17 Q6 原生特化、12-21~23 Q4_0 kernel 与 QSA union/shard 移植、12-23/24 Shale prefill 机制移植；200W 生产基线见 `BENCH.md` §10，prefill 机制见 §12） |
+| 本 fork 搭建日期 | 2026-12-14 · **最后更新 2026-12-26**（含 12-15 QSA 竞态修复、12-16 PP 行与内核优化、12-17 Q6 原生特化、12-21~23 Q4_0 kernel 与 QSA union/shard 移植、12-23/24 Shale prefill 机制移植、12-26 Q6_K dequant 位一致优化与 decode graph 容量优化；200W 生产基线见 `BENCH.md` §10，prefill 机制见 §12） |
 | 状态 | 生产可用（`strata start` 一键、开机自启、1M 上下文、视觉可用；**200W 功耗墙基线 12-23**：prefill 8K/32K/128K = 3,707/4,318/4,240 tok/s，decode ~205–216 tok/s，加载 26.6 s，`BENCH.md` §10；**12-24 Shale 机制后 prefill 8K 4,301 / 32K 5,172~5,480 tok/s**，decode 不变，§12） |
 
 ## 相对上游的改动（全部在本仓库内，可与上游重新合并）
@@ -28,6 +28,8 @@
 | 11 | ★ **Q4_0 kernel + QSA block-union/shard + router-f16（12-21~23）**：① Q4_0 down expert kernel `moe_q4_0.cuh` + `moe_fused_iq.cu` 的 Q4_0 fused-prefill 支持（`STRATA_Q40_DOWN` A/B 开关，12-21）；② prompt expert stage 按 arena 可借出槽位定尺寸（修 ~300k 后 prefill 尾部变慢）；③ Turing QSA 8-token block-union FP16 HMMA prompt attention（`attn_prompt_i8.cuh`/`qsa.cuh`/`kernels.*` union port + QSA shard ring：peer scores/flag 接线，12-22）；④ router-f16 port（W = W_hi + W_lo 补偿，`pf_common.cuh`/`prefill.cu` vec port）；⑤ HC s2 校准（`rprime` 接受 s2 gate，bench 门控位一致；松模式 `FNX_PF_HCSPLIT_LT=2` 经启动脚本透传）；⑥ `server.py` 修 sfnx BDONE 位置式 draft 计数（此前批量槽位恒报 draft_n=0）。档位 json 同步当前生产参数（q6：reserve 512、budget 16384、HCSPLIT_LT=2） | `patches/split-q40-qsaunion-20261223.patch`、`SRC/engine/src/split/src/moe_q4_0.cuh`、`SRC/terminal/serve/server.py`、`SRC/strata-qwen4-q6-tp2-nvlink.json` |
 
 | 12 | ★ **Q6_K dequant 位一致指令级优化（12-26）**：`mm_loadu4` 改 `__funnelshift_r`（精确窗口 `w[i+s/4]`、移位 `(s*8)%32`；sm_75 PTX 70→20 条，20 万随机向量位等价 PASS）+ Q6_K `ds0/ds1/m0/m1` scale 从 `put()` 提到 `fetch()`。不动权重布局（与 decode 共享），200W 冷读交替 2 轮 md5 校验：8K 4801.3→4924.2 tok/s（**+2.56%**）、32K 5410.2→5517.7（**+1.99%**），配对 4/4 胜；`BENCH.md` §13 | `patches/prefill-q6k-funnel-20261226.patch` |
+
+| 13 | ★ **decode 自动化优化：graph 预捕获 + 缓存容量（12-26）**：纠错双卡带宽模型（1232 GB/s 标称、实测仅用 23~52%，远未到带宽墙）；逐算子微基准否决 router f16split；`FNX_PRECAP=1` + `FNX_PRECAP_GRAPHS=512` 三轮交替 A/B，8K +2~8%、32K +9.85~13.90%，合计 decode +8~13%，零精度风险；`BENCH.md` §14、`deploy/strata-tp2.service` | `deploy/strata-tp2.service`（env 两行）、`decode-auto/`、`DECODE-AUTO-PLAN.md` |
 
 补丁回放方法（对干净的 fork 检出）：
 
