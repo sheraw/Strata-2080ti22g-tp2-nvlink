@@ -143,22 +143,22 @@ template <> struct MmTile<T_Q5_K> {
 __device__ __forceinline__ uint4 mm_loadu4(const uint8_t* p) {
     const uintptr_t a = (uintptr_t) p;
     const uint32_t* q = reinterpret_cast<const uint32_t*>(a & ~(uintptr_t) 15);
-    uint32_t w[8];
+    uint32_t w[5];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) w[i] = q[i];
+    for (int i = 0; i < 5; ++i) w[i] = q[i];
     const int s = (int) (a & 15);
-    auto get = [&](int i) -> uint32_t {
-        const int bit = s * 8 + i * 32, wi = bit / 32, sh = bit % 32;
-        return sh ? ((w[wi] >> sh) | (w[wi + 1] << (32 - sh))) : w[wi];
-    };
-    return make_uint4(get(0), get(1), get(2), get(3));
+    const int w4 = s >> 2, sh = (s * 8) & 31;  // exact: bit = s*8 + i*32 -> wi = i + s/4, sh = (s*8)%32
+    return make_uint4(__funnelshift_r(w[w4],     w[w4 + 1], sh),
+                      __funnelshift_r(w[w4 + 1], w[w4 + 2], sh),
+                      __funnelshift_r(w[w4 + 2], w[w4 + 3], sh),
+                      __funnelshift_r(w[w4 + 3], w[w4 + 4], sh));
 }
 // Q6_K (2026-12-17): 210-byte blocks: ql[128] low 4 bits, qh[64] high 2 bits in 4 two-bit fields per byte,
 // scales[16] one per 16-value sub-block, d f16. A 64-column step is two 32-value groups of the same nibble half;
 // the two MM_TPR threads take 16 values each (l0 = 16 * i) of both groups.
 template <> struct MmTile<T_Q6_K> {
     uint4 qla, qlb, qh;   // ql[l0..l0+15], ql[32+l0..], qh[l0..l0+15] of this step
-    float d; int8_t s0, s1; bool live;
+    __half2 ds0, ds1, m0, m1; bool live;  // 2026-12-26: scale/mbias hoisted from put() to fetch()
     __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int) {
         const int r = mm_kq_row(), i = mm_kq_part(), row = row0 + r, l0 = 16 * i;
         live = row < nrows;
@@ -169,8 +169,12 @@ template <> struct MmTile<T_Q6_K> {
             qlb = mm_loadu4(b + n * 64 + 32 + l0);
             qh  = mm_loadu4(b + 128 + n * 32 + l0);
             const int8_t* sc = (const int8_t*) b + 192 + n * 8 + 4 * s + i;
-            s0 = sc[0]; s1 = sc[2];
-            d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(b + 208)));
+            const float d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(b + 208)));
+            const float f0 = d * (float) sc[0], f1 = d * (float) sc[2];
+            ds0 = __float2half2_rn(f0);
+            ds1 = __float2half2_rn(f1);
+            m0  = __float2half2_rn(-32.f * f0);
+            m1  = __float2half2_rn(-32.f * f1);
         }
     }
     __device__ __forceinline__ void put(int k0, int, __half* sw) const {
@@ -178,8 +182,6 @@ template <> struct MmTile<T_Q6_K> {
         const int s = (k0 % 128) / 64;
         __half2 lo[8], hi[8];
         if (live) {
-            const __half2 ds0 = __float2half2_rn(d * s0), ds1 = __float2half2_rn(d * s1);
-            const __half2 m0 = __float2half2_rn(-32.f * d * s0), m1 = __float2half2_rn(-32.f * d * s1);
             const uint32_t q[4] = {qla.x, qla.y, qla.z, qla.w}, q2[4] = {qlb.x, qlb.y, qlb.z, qlb.w};
             const uint32_t h[4] = {qh.x, qh.y, qh.z, qh.w};
             const __half2 k = mm_k1024();
