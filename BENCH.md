@@ -437,3 +437,20 @@ A/B（200W，冷读 reused=0，fresh nonce，交替 B/O/O/B，每臂 md5 断言 
 - 生产配置：`deploy/strata-tp2.service` 中 `FNX_PRECAP=1` + `FNX_PRECAP_GRAPHS=512`，
   引擎仍为 OPT3 `a123d4aa7`（`6c27c57a`），200W。
 - 回滚：删除上述两行 env + `systemctl --user daemon-reload` + `restart strata-tp2.service`。
+
+### 14.5 生产修复记录（2026-12-27）
+
+12-26 的 decode P0 取证（`FNX_EAGER=1 FNX_OP_TIME=1 FNX_OP_TIME_W=40 FNX_DECODE_STATS=1`）
+与长期开启的 `STRATA_LOOP_DEBUG=1` 曾残留在生产 unit 中，导致：
+- `FNX_EAGER=1` 强制 decode 走 eager，绕开 `FNX_PRECAP=1` + `FNX_PRECAP_GRAPHS=512` 的全部收益；
+- `FNX_OP_TIME` 每 40 窗刷日志、`STRATA_LOOP_DEBUG` 每 256 tok 打印 `loop check`，
+  放大日志中 loop/timeout 关键词（曾误判为无限循环复发）。
+
+实际 reasoning-loop 检测（#728 `reasoning_loop_recovery="recover"`）工作正常：
+12-26 日志 6 次 `repeated reasoning detected`（均在 2304 tok、coverage≈0.282），
+均被低-effort 恢复路径拦下，38 次请求全部 `(stop, cancel=False)` 正常结束，无死循环。
+
+修复：清理上述 5 个调试 env，`deploy/strata-tp2.service` 与本机生产 unit 的 env 完全一致
+（仅差本机私有 `STRATA_ALLOWED_HOSTS` 远程访问白名单）；重启 `loaded`、
+预热确认 23 captures / 9 graphs 生效，引擎仍 OPT3 `6c27c57a`、200W。
+**今后所有 relay 脚本的 `BAK` 必须从干净 deploy 模板取，不得从取证态 unit 保存。**

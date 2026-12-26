@@ -46,7 +46,6 @@ Environment=FNX_PF_YIELD_ROWS=4096
 Environment=BATCH=2
 Environment=STRATA_BATCH_MTP=1
 Environment=STRATA_BATCH_MTP_SERIAL=1
-Environment=STRATA_LOOP_DEBUG=1
 Environment=REASONING_BUDGET_TOKENS=16384
 # 2026-12-14：两卡 QSA split 在 chunk 满 8192 行时越界（prefill.cu:1779 peer copy），当时关掉。
 # 2026-12-15：两拍 flag 竞态修复（FORK #6）后长 prompt 全过，重新打开；250W 下 prefill +11.9%、decode +5%。
