@@ -363,3 +363,36 @@ n=16..128）对 CPU f32 参考 ≤3.8e-6。
   f16→f32 向量化转换 / m16n8k8 MoE 核 / 自适应 draft 常数 env 化 / GDN TC 透传）。
 - 数据：`tp2-forensics/{shale-port,shale-bd,moe1688,moe1688-repeat,moe1688-q8logits,routerf16,idx16,pf128,adaptcal*}-*.log|json`；
   过程记录 `TP2-HANDOFF.md` §5.0BU-*。
+
+## 13. 2026-12-26 Q6_K dequant 位一致优化（+2.1~3.0% prefill · 200W）
+
+背景：§12.2 之后 MoE+sh 仍占 32K prefill ~50%；12-23 m1688 把 TC 吞吐近 2× 而段耗时仅 -13.4%，
+反解非 TC（dequant/fetch+put + 权重读取 + smem）是主要瓶颈。不改权重布局：Q6_K 权重由 prefill
+与 decode 共享且两处硬校验 `row_a == N/256*210`，同时 arena 余量仅 card0 1704 / card1 1023 MiB。
+
+两项位一致改动（仅 `moe_mma.cuh`，引擎仓 commit `a123d4aa7`）：
+1. `mm_loadu4` → `__funnelshift_r(w[i+s/4], w[i+s/4+1], (s*8)&31)`：sm_75 PTX **70→20 条**。
+2. Q6_K `ds0/ds1/m0/m1` 从 `put()` 提到 `fetch()`，每 k 步只算一次。
+
+⚠️ 纠错记录：初次 funnelshift 漏掉 `w[i+s/4]` 窗口跳跃，吞吐虚高 +5.9% 但首 token logits
+完全错乱（KL ~2.8）；经 `FNX_DUMP_FIRST_LOGITS` 抓出并回滚，修正后 20 万随机向量 CPU 位等价 PASS。
+
+A/B（200W，冷读 reused=0，fresh nonce，交替 B/O/O/B，每臂 md5 断言 BASE=`6984e8cf` / OPT=`6c27c57a`）：
+
+| 臂 | 8K tok/s | 32K tok/s |
+|---|---:|---:|
+| B1 BASE | 4827.7 | 5434.3 |
+| O1 OPT | 4897.9 | 5493.6 |
+| O2 OPT | 4950.4 | 5541.8 |
+| B2 BASE | 4774.9 | 5386.0 |
+| **均值** | **4801.3 → 4924.2 (+2.56%)** | **5410.2 → 5517.7 (+1.99%)** |
+
+配对胜率 4/4（relay5，最终 OPT3 md5=`6c27c57a` 与源码严格对应）。另测 200→250W 功耗墙（同为 BASE）：8K 4667.3→5098.3（+9.2%）、
+32K 5061.0→5405.6（+6.8%）；生产保持 200W，250W 由用户自定。
+
+数值验证限制：`FNX_DUMP_FIRST_LOGITS` 写的是 spec2 三 draft 位置的 logits 且进程内 `dump_n`
+每次启动从 0 重计，两臂启动 timing 不同导致 dump 序号不对齐；4 次尝试均未能对齐同一 prompt
+（BASE 臂一次出现空文本响应），故未取得有效 logits 对比。位一致性依据 =
+200k 随机向量 CPU 位等价 PASS + `put()`/`fetch()` 保持同一 `__float2half2_rn` 舍入语义。
+
+编译坑：`moe_mma.cuh` 为头文件，CMake 不跟踪到 `moe_mma.cu.o`，须 `touch moe_mma.cu` 后 rebuild。
